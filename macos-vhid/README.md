@@ -17,6 +17,12 @@ cargo test -p input-emulation --no-default-features --features macos-vhid --lock
 
 The helper script pins the SDK to the official v8.9.0 commit and runs its local decoder self-test. For a controlled runtime test, start the official driver daemon if needed, start the foreground helper with `sudo target/keystitch-vhid/helper "$(id -u)"`, then launch the ordinary-user Lan Mouse binary with `--emulation-backend macos-vhid` and a test-only config and port. The helper accepts one connection from the explicitly authorized UID, checks the driver's readiness and quits on disconnect. The app must have macOS accessibility and input control permission for its pointer path. Do not run the application as root. The experimental mode requires an explicit feature and backend selection and fails when the helper is missing or unavailable.
 
+A focused connection probe can be run as the ordinary user while the foreground helper is waiting. It verifies the actual Rust connection, root peer credentials, readiness handshake and an empty report ACK without typing or needing CoreGraphics permissions:
+
+```sh
+cargo test -p input-emulation --no-default-features --features macos-vhid --locked -- --ignored --exact macos_vhid::tests::helper_hardware_probe
+```
+
 The user-side backend maps evdev keys via the upstream keycode crate's USB keyboard page and tracks pressed modifiers and keys per remote handle. Linux KEY_FN (464) maps to Apple top-case Fn usage 0x03, F19 maps to keyboard usage 0x6e, and Hangul/Hanja remain HID LANG1/LANG2. A sender-side mapping to the user's native shortcut is a separate milestone. Consumer usages outside the keyboard page and special keys without a mapping are currently unsupported and logged. MacOS provides key repeat for a held HID key.
 
 ## Local protocol v1

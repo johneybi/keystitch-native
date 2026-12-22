@@ -88,40 +88,7 @@ pub(crate) struct MacOsVhid {
 impl MacOsVhid {
     pub(crate) async fn new() -> Result<Self, EmulationCreationError> {
         let pointer = MacOSEmulation::new()?;
-        let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(SOCKET))
-            .await
-            .map_err(|_| {
-                EmulationCreationError::MacOsVhid(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "helper connection timed out",
-                ))
-            })?
-            .map_err(EmulationCreationError::MacOsVhid)?;
-        if stream
-            .peer_cred()
-            .map_err(EmulationCreationError::MacOsVhid)?
-            .uid()
-            != 0
-        {
-            return Err(EmulationCreationError::MacOsVhid(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "helper must run as root",
-            )));
-        }
-        let ready = timeout(Duration::from_secs(15), stream.read_u8())
-            .await
-            .map_err(|_| {
-                EmulationCreationError::MacOsVhid(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "driver readiness timed out",
-                ))
-            })?
-            .map_err(EmulationCreationError::MacOsVhid)?;
-        if ready != VERSION {
-            return Err(EmulationCreationError::MacOsVhid(io::Error::other(
-                "incompatible helper protocol",
-            )));
-        }
+        let stream = connect_helper().await?;
         Ok(Self {
             pointer,
             socket: Some(stream),
@@ -146,6 +113,44 @@ impl MacOsVhid {
         Ok(())
     }
 }
+async fn connect_helper() -> Result<UnixStream, EmulationCreationError> {
+    let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(SOCKET))
+        .await
+        .map_err(|_| {
+            EmulationCreationError::MacOsVhid(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "helper connection timed out",
+            ))
+        })?
+        .map_err(EmulationCreationError::MacOsVhid)?;
+    if stream
+        .peer_cred()
+        .map_err(EmulationCreationError::MacOsVhid)?
+        .uid()
+        != 0
+    {
+        return Err(EmulationCreationError::MacOsVhid(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper must run as root",
+        )));
+    }
+    let ready = timeout(Duration::from_secs(15), stream.read_u8())
+        .await
+        .map_err(|_| {
+            EmulationCreationError::MacOsVhid(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "driver readiness timed out",
+            ))
+        })?
+        .map_err(EmulationCreationError::MacOsVhid)?;
+    if ready != VERSION {
+        return Err(EmulationCreationError::MacOsVhid(io::Error::other(
+            "incompatible helper protocol",
+        )));
+    }
+    Ok(stream)
+}
+
 async fn send_report(socket: &mut UnixStream, frame: &[u8; REPORT_SIZE]) -> io::Result<()> {
     timeout(IO_TIMEOUT, async {
         socket.write_all(frame).await?;
@@ -264,5 +269,14 @@ mod tests {
             assert!(send_report(&mut client, &frame).await.is_err());
         };
         tokio::join!(responder, sender);
+    }
+    /// Checks the production socket handshake without sending any non-empty HID report.
+    #[tokio::test]
+    #[ignore = "requires the official driver daemon and foreground helper"]
+    async fn helper_hardware_probe() {
+        let mut socket = connect_helper().await.unwrap();
+        send_report(&mut socket, &Pressed::default().report().unwrap())
+            .await
+            .unwrap();
     }
 }
