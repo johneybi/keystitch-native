@@ -849,3 +849,53 @@ impl TryFrom<Windows> for Linux {
         }
     }
 }
+
+/// Translate a Windows low-level keyboard hook's virtual key and scan code.
+/// Korean IME keys can be reported with 0xF1/0xF2 scans, LANG1/2, or Right Alt/Ctrl.
+/// Preserve other physical scan codes, including Japanese Kana (VK_KANA aliases VK_HANGUL).
+pub fn windows_capture_key(vk: u32, scan: u32, extended: bool) -> Option<Linux> {
+    const VK_HANGUL: u32 = 0x15;
+    const VK_HANJA: u32 = 0x19;
+    let raw = match scan {
+        0xe000..=0xe0ff => scan & 0xff,
+        _ => scan,
+    };
+    match (vk, raw) {
+        (_, 0xf2 | 0x72) | (VK_HANGUL, 0 | 0x38) => Some(Linux::KeyHanguel),
+        (_, 0xf1 | 0x71) | (VK_HANJA, 0 | 0x1d) => Some(Linux::KeyHanja),
+        _ => {
+            let code = if extended { scan | 0xe000 } else { scan };
+            Windows::try_from(code).ok()?.try_into().ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod capture_key_tests {
+    use super::*;
+    #[test]
+    fn korean_and_standard_keys_are_distinct() {
+        for (vk, scan, extended, expected) in [
+            (0x15, 0, false, Linux::KeyHanguel),
+            (0x15, 0xf2, false, Linux::KeyHanguel),
+            (0x15, 0x38, true, Linux::KeyHanguel),
+            (0x15, 0x72, false, Linux::KeyHanguel),
+            (0xa5, 0x38, true, Linux::KeyRightalt),
+            (0xa4, 0x38, false, Linux::KeyLeftAlt),
+            (0x19, 0xf1, false, Linux::KeyHanja),
+            (0x19, 0x1d, true, Linux::KeyHanja),
+            (0xa3, 0x1d, true, Linux::KeyRightCtrl),
+            (0x41, 0x1e, false, Linux::KeyA),
+            (0x70, 0x3b, false, Linux::KeyF1),
+            (0x71, 0x3c, false, Linux::KeyF2),
+        ] {
+            assert_eq!(windows_capture_key(vk, scan, extended), Some(expected));
+        }
+        // A Japanese Kana scancode must not be treated as the Korean language switch.
+        assert_ne!(
+            windows_capture_key(0x15, 0x70, false),
+            Some(Linux::KeyHanguel)
+        );
+        assert_eq!(windows_capture_key(0xff, 0xaa, false), None);
+    }
+}

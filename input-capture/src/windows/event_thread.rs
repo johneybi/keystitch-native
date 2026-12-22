@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode::{self, Linux},
+    scancode,
 };
 
 use super::{CaptureEvent, Position, display_util};
@@ -436,21 +436,17 @@ fn update_clients(request: ClientUpdate) {
 
 fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {
     let kybrdllhookstruct: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let mut scan_code = kybrdllhookstruct.scanCode;
-    log::trace!("scan_code: {scan_code}");
-    if kybrdllhookstruct.flags.contains(LLKHF_EXTENDED) {
-        scan_code |= 0xE000;
-    }
-    let Ok(win_scan_code) = scancode::Windows::try_from(scan_code) else {
-        log::warn!("failed to translate to windows scancode: {scan_code}");
+    let vk = kybrdllhookstruct.vkCode;
+    let scan = kybrdllhookstruct.scanCode;
+    let extended = kybrdllhookstruct.flags.contains(LLKHF_EXTENDED);
+    log::trace!(
+        "keyboard hook vk={vk:#x} scan={scan:#x} flags={:#x}",
+        kybrdllhookstruct.flags.0
+    );
+    let Some(linux_scan_code) = scancode::windows_capture_key(vk, scan, extended) else {
+        log::debug!("unmapped keyboard hook vk={vk:#x} scan={scan:#x} extended={extended}");
         return None;
     };
-    log::trace!("windows_scan: {win_scan_code:?}");
-    let Ok(linux_scan_code): Result<Linux, ()> = win_scan_code.try_into() else {
-        log::warn!("failed to translate into linux scancode: {win_scan_code:?}");
-        return None;
-    };
-    log::trace!("windows_scan: {linux_scan_code:?}");
     let scan_code = linux_scan_code as u32;
     match wparam {
         WPARAM(p) if p == WM_KEYDOWN as usize => Some(KeyboardEvent::Key {
