@@ -1,5 +1,6 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
+use crate::mouse_mapping::MouseMappings;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
@@ -67,6 +68,7 @@ struct ConfigToml {
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
     macos_ime_remap: Option<bool>,
+    mouse_button_mapping: Option<MouseMappings>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -291,6 +293,7 @@ pub struct Config {
     watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct ConfigClient {
     pub ips: HashSet<IpAddr>,
     pub hostname: Option<String>,
@@ -526,6 +529,14 @@ impl Config {
             .unwrap_or(false)
     }
 
+    /// Mouse actions applied to remote input on this receiving computer.
+    pub(crate) fn mouse_button_mapping(&self) -> MouseMappings {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.mouse_button_mapping.clone())
+            .unwrap_or_default()
+    }
+
     /// release bind for returning control to the host
     pub fn release_bind(&self) -> Vec<scancode::Linux> {
         self.config_toml
@@ -616,5 +627,20 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mouse_mapping_config_tests {
+    use super::*;
+    #[test]
+    fn mapping_round_trips_with_existing_peer_settings() {
+        let legacy: ConfigToml = toml::from_str("port = 24990\nmacos_ime_remap = true\n[[clients]]\nposition = 'right'\nactivate_on_startup = true").unwrap();
+        assert!(legacy.mouse_button_mapping.is_none());
+        let current: ConfigToml = toml::from_str("port = 24990\nmacos_ime_remap = true\n[mouse_button_mapping]\nback = { action = 'disabled' }\n[[clients]]\nposition = 'right'\nactivate_on_startup = true").unwrap();
+        assert_eq!(current.clients, legacy.clients);
+        assert_eq!(current.macos_ime_remap, legacy.macos_ime_remap);
+        let written = toml_edit::ser::to_string_pretty(&current).unwrap();
+        assert_eq!(toml::from_str::<ConfigToml>(&written).unwrap(), current);
     }
 }

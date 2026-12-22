@@ -11,4 +11,5 @@ mod handoff;
 mod ime_remap;
 pub mod ime_wire_probe;
 mod listen;
+mod mouse_mapping;
 pub mod service;

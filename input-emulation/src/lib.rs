@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use input_event::{Event, KeyboardEvent};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
@@ -85,6 +85,7 @@ pub struct InputEmulation {
     emulation: Box<dyn Emulation>,
     handles: HashSet<EmulationHandle>,
     pressed_keys: HashMap<EmulationHandle, HashSet<u32>>,
+    pressed_buttons: HashMap<EmulationHandle, HashSet<u32>>,
 }
 
 /// identifies the window that portal dialogs are attached to
@@ -104,6 +105,7 @@ impl InputEmulation {
             emulation: Box::new(macos_vhid::MacOsVhid::keyboard_probe().await?),
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
+            pressed_buttons: HashMap::new(),
         })
     }
 
@@ -136,6 +138,7 @@ impl InputEmulation {
             emulation,
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
+            pressed_buttons: HashMap::new(),
         })
     }
 
@@ -192,6 +195,19 @@ impl InputEmulation {
                 }
                 Ok(())
             }
+            Event::Pointer(PointerEvent::Button { button, state, .. }) => {
+                if let Some(buttons) = self.pressed_buttons.get_mut(&handle) {
+                    let changed = match state {
+                        0 => buttons.remove(&button),
+                        1 => buttons.insert(button),
+                        _ => false,
+                    };
+                    if changed {
+                        self.emulation.consume(event, handle).await?;
+                    }
+                }
+                Ok(())
+            }
             _ => self.emulation.consume(event, handle).await,
         }
     }
@@ -199,6 +215,7 @@ impl InputEmulation {
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
         if self.handles.insert(handle) {
             self.pressed_keys.insert(handle, HashSet::new());
+            self.pressed_buttons.insert(handle, HashSet::new());
             self.emulation.create(handle).await;
             true
         } else {
@@ -207,8 +224,12 @@ impl InputEmulation {
     }
 
     pub async fn destroy(&mut self, handle: EmulationHandle) {
-        let _ = self.release_keys(handle).await;
         if self.handles.remove(&handle) {
+            self.release_buttons(handle).await;
+            if let Err(e) = self.release_keys(handle).await {
+                log::warn!("releasing keys: {e}");
+            }
+            self.pressed_buttons.remove(&handle);
             self.pressed_keys.remove(&handle);
             self.emulation.destroy(handle).await
         }
@@ -221,7 +242,23 @@ impl InputEmulation {
         self.emulation.terminate().await
     }
 
+    async fn release_buttons(&mut self, handle: EmulationHandle) {
+        if let Some(buttons) = self.pressed_buttons.get_mut(&handle) {
+            for button in buttons.drain() {
+                let event = Event::Pointer(PointerEvent::Button {
+                    time: 0,
+                    button,
+                    state: 0,
+                });
+                if let Err(e) = self.emulation.consume(event, handle).await {
+                    log::warn!("releasing mouse button {button}: {e}");
+                }
+            }
+        }
+    }
+
     pub async fn release_keys(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
+        let mut result = Ok(());
         if let Some(keys) = self.pressed_keys.get_mut(&handle) {
             let keys = keys.drain().collect::<Vec<_>>();
             for key in keys {
@@ -230,7 +267,9 @@ impl InputEmulation {
                     key,
                     state: 0,
                 });
-                self.emulation.consume(event, handle).await?;
+                if let Err(e) = self.emulation.consume(event, handle).await {
+                    result = Err(e);
+                }
                 if let Ok(key) = input_event::scancode::Linux::try_from(key) {
                     log::warn!("releasing stuck key: {key:?}");
                 }
@@ -243,8 +282,8 @@ impl InputEmulation {
             locked: 0,
             group: 0,
         });
-        self.emulation.consume(event, handle).await?;
-        Ok(())
+        let reset = self.emulation.consume(event, handle).await;
+        result.and(reset)
     }
 
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
@@ -280,4 +319,79 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::{BTN_BACK, BTN_FORWARD, scancode::Linux};
+
+    struct Recording(Arc<Mutex<Vec<Event>>>);
+    #[async_trait]
+    impl Emulation for Recording {
+        async fn consume(
+            &mut self,
+            event: Event,
+            _: EmulationHandle,
+        ) -> Result<(), EmulationError> {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+        async fn create(&mut self, _: EmulationHandle) {}
+        async fn destroy(&mut self, _: EmulationHandle) {}
+        async fn terminate(&mut self) {}
+    }
+    #[tokio::test]
+    async fn held_buttons_and_keys_are_released_when_handoff_disappears() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut emulation = InputEmulation {
+            emulation: Box::new(Recording(events.clone())),
+            handles: HashSet::new(),
+            pressed_keys: HashMap::new(),
+            pressed_buttons: HashMap::new(),
+        };
+        emulation.create(1).await;
+        let button = |button, state| {
+            Event::Pointer(PointerEvent::Button {
+                time: 0,
+                button,
+                state,
+            })
+        };
+        let key = |state| {
+            Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: Linux::KeyLeftShift as u32,
+                state,
+            })
+        };
+        for event in [
+            button(BTN_BACK, 1),
+            button(BTN_BACK, 1),
+            button(BTN_FORWARD, 1),
+            button(BTN_FORWARD, 0),
+            key(1),
+        ] {
+            emulation.consume(event, 1).await.unwrap();
+        }
+        emulation.destroy(1).await;
+        emulation.destroy(1).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                button(BTN_BACK, 1),
+                button(BTN_FORWARD, 1),
+                button(BTN_FORWARD, 0),
+                key(1),
+                button(BTN_BACK, 0),
+                key(0),
+                Event::Keyboard(KeyboardEvent::Modifiers {
+                    depressed: 0,
+                    latched: 0,
+                    locked: 0,
+                    group: 0
+                })
+            ]
+        );
+    }
 }

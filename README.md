@@ -425,6 +425,28 @@ port = 4242
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
 
+### Remote mouse button mapping
+
+Set `[mouse_button_mapping]` in the config of the receiving computer. The mapping affects incoming remote mouse input only. Any of `left`, `right`, `middle`, `back`, and `forward` can be configured independently; each unspecified button retains its native behavior. For example, to use macOS browser navigation shortcuts instead of native side events:
+
+```toml
+[mouse_button_mapping]
+back = { action = "shortcut", keys = ["KeyLeftMeta", "KeyLeftbrace"] }
+forward = { action = "shortcut", keys = ["KeyLeftMeta", "KeyRightbrace"] }
+```
+
+On Windows, the corresponding browser shortcuts typically use `KeyLeftAlt` and `KeyLeft` / `KeyRight`.
+
+| Action | Example | Result |
+| --- | --- | --- |
+| `button` | `{ action = "button", button = "forward" }` | Hold the selected logical mouse button until release |
+| `shortcut` | `{ action = "shortcut", keys = ["KeyLeftCtrl", "KeyC"] }` | Press and release the key chord once per click |
+| `hold-keys` | `{ action = "hold-keys", keys = ["KeyLeftShift"] }` | Hold the keys until the mouse button is released |
+| `disabled` | `{ action = "disabled" }` | Ignore that button |
+
+Lists contain one to eight distinct Linux key names in press order. Chords release in reverse order. A configuration reload affects new presses; a held button retains its original action until release. If the configured keyboard shortcut is unsupported by the receiving backend or application, use a native button mapping or another supported combination. The receiver releases held mapped buttons and keys when a handoff ends or disconnects.
+
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.

@@ -63,6 +63,22 @@ fn drag_event_type(button: u32) -> CGEventType {
     }
 }
 
+fn mouse_button(button: u32) -> CGMouseButton {
+    match button {
+        BTN_LEFT => CGMouseButton::Left,
+        BTN_RIGHT => CGMouseButton::Right,
+        _ => CGMouseButton::Center,
+    }
+}
+
+fn side_button_number(button: u32) -> Option<i64> {
+    match button {
+        BTN_BACK => Some(3),
+        BTN_FORWARD => Some(4),
+        _ => None,
+    }
+}
+
 /// Whether "Natural Scrolling" (`com.apple.swipescrolldirection`) is on. Real HID devices get
 /// this applied before their CGEvent exists; synthetic events bypass it, so we replicate it here
 /// to match what a real mouse would do on this Mac. See lan-mouse#481.
@@ -401,17 +417,17 @@ impl Emulation for MacOSEmulation {
 
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
-                        let event_type = self
-                            .pressed_buttons
-                            .iter()
-                            .next()
-                            .map(|&btn| drag_event_type(btn))
-                            .unwrap_or(CGEventType::MouseMoved);
+                        let held = self
+                            .previous_button
+                            .filter(|button| self.pressed_buttons.contains(button))
+                            .or_else(|| self.pressed_buttons.iter().copied().min());
+                        let event_type =
+                            held.map(drag_event_type).unwrap_or(CGEventType::MouseMoved);
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
                             mouse_location,
-                            CGMouseButton::Left,
+                            held.map(mouse_button).unwrap_or(CGMouseButton::Left),
                         ) {
                             Ok(e) => e,
                             Err(_) => {
@@ -419,6 +435,12 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
+                        if let Some(number) = held.and_then(side_button_number) {
+                            event.set_integer_value_field(
+                                EventField::MOUSE_EVENT_BUTTON_NUMBER,
+                                number,
+                            );
+                        }
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
                         event.post(CGEventTapLocation::HID);
@@ -429,11 +451,7 @@ impl Emulation for MacOSEmulation {
                         state,
                     } => {
                         // button number for OtherMouse events (3 = back, 4 = forward, etc.)
-                        let cg_button_number: Option<i64> = match button {
-                            BTN_BACK => Some(3),
-                            BTN_FORWARD => Some(4),
-                            _ => None,
-                        };
+                        let cg_button_number = side_button_number(button);
                         let (event_type, mouse_button) = match (button, state) {
                             (BTN_LEFT, 1) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
                             (BTN_LEFT, 0) => (CGEventType::LeftMouseUp, CGMouseButton::Left),

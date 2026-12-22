@@ -5,8 +5,8 @@ use input_event::{
 };
 
 use async_trait::async_trait;
-use std::ops::BitOrAssign;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::{cell::Cell, ops::BitOrAssign};
 use tokio::task::AbortHandle;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
@@ -77,9 +77,13 @@ impl Emulation for WindowsEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {}
+    async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.kill_repeat_task();
+    }
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.kill_repeat_task();
+    }
 }
 
 impl WindowsEmulation {
@@ -104,13 +108,22 @@ impl WindowsEmulation {
 }
 
 fn send_input_safe(input: INPUT) {
-    unsafe {
-        loop {
-            /* retval = number of successfully submitted events */
-            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 {
-                break;
+    // SendInput can be denied (for example by UIPI). Spinning on it blocks
+    // the input service, including the mouse return and disconnect cleanup.
+    if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 0 {
+        thread_local! { static LAST_FAILURE: Cell<Option<Instant>> = const { Cell::new(None) }; }
+        LAST_FAILURE.with(|last| {
+            if last
+                .get()
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            {
+                last.set(Some(Instant::now()));
+                log::warn!(
+                    "Windows SendInput failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
-        }
+        });
     }
 }
 

@@ -170,6 +170,7 @@ impl Service {
         let emulation = Emulation::new(
             emulation_backend,
             listener,
+            config.mouse_button_mapping(),
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
         );
@@ -334,22 +335,41 @@ impl Service {
     }
 
     fn handle_config_change(&mut self) {
-        for h in self.client_manager.registered_clients() {
-            self.remove_client(h);
-        }
-        for c in self.config.clients() {
-            let handle = self.client_manager.add_with_config(c);
-            log::info!("added client {handle}");
-            let (c, s) = self.client_manager.get_state(handle).unwrap();
-            if s.active {
-                self.client_manager.deactivate_client(handle);
-                self.activate_client(handle);
+        let configured = self.config.clients();
+        let current: Vec<_> = self
+            .client_manager
+            .get_client_states()
+            .into_iter()
+            .map(|(_, c, s)| ConfigClient {
+                ips: HashSet::from_iter(c.fix_ips),
+                hostname: c.hostname,
+                port: c.port,
+                pos: c.pos,
+                active: s.active,
+                enter_hook: c.cmd,
+                leave_hook: c.leave_cmd,
+            })
+            .collect();
+        if configured != current {
+            for h in self.client_manager.registered_clients() {
+                self.remove_client(h);
             }
-            self.notify_frontend(FrontendEvent::Created(handle, c, s));
+            for c in configured {
+                let handle = self.client_manager.add_with_config(c);
+                log::info!("added client {handle}");
+                let (c, s) = self.client_manager.get_state(handle).unwrap();
+                if s.active {
+                    self.client_manager.deactivate_client(handle);
+                    self.activate_client(handle);
+                }
+                self.notify_frontend(FrontendEvent::Created(handle, c, s));
+            }
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         self.capture.set_ime_remap(self.config.macos_ime_remap());
+        self.emulation
+            .set_mouse_button_mapping(self.config.mouse_button_mapping());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()

@@ -283,6 +283,9 @@ mod tests {
             (Linux::KeyHanja, 0x91),
             (Linux::KeyRightalt, 0xe6),
             (Linux::KeyLeftAlt, 0xe2),
+            (Linux::KeyLeftMeta, 0xe3),
+            (Linux::KeyLeftbrace, 0x2f),
+            (Linux::KeyRightbrace, 0x30),
             (Linux::KeyRightmeta, 0xe7),
         ] {
             assert_eq!(usage(key as u32), Some(Usage::Keyboard(expected)));

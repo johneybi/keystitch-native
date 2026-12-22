@@ -6,6 +6,13 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# Optional mappings for remote mouse input received by this machine.
+# Defaults to the original button for every omitted entry.
+# [mouse_button_mapping]
+# back = { action = "shortcut", keys = ["KeyLeftMeta", "KeyLeftbrace"] }
+# forward = { action = "shortcut", keys = ["KeyLeftMeta", "KeyRightbrace"] }
+# middle = { action = "button", button = "middle" }
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
