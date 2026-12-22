@@ -1,0 +1,313 @@
+{
+  "tested_commit": "6b4eb694ce9b98ba6cf3c974e592593924ddd089",
+  "date": "2026-12-22",
+  "sender": "Windows native production lan-mouse daemon, real keyboard and mouse",
+  "receiver": "Mac production lan-mouse daemon, macos-vhid-fn-f19",
+  "guard_ms": 20,
+  "browsers": {
+    "chrome": {
+      "text_result": {
+        "kind": "text",
+        "browser": "chrome",
+        "step": 1,
+        "value": "가나abc가나abc가나abc가나abc",
+        "match": false,
+        "time": 1797925388.234839
+      },
+      "requested_rounds": 3,
+      "actual_rounds": 4,
+      "matches_actual_round_count": true,
+      "side_button_and_navigation_events": [
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 1,
+          "persisted": false,
+          "time": 1797925333.259972
+        },
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 2,
+          "persisted": false,
+          "time": 1797925396.8266869
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 2,
+          "type": "mousedown",
+          "button": 3,
+          "trusted": true,
+          "time": 1797925398.341412
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 2,
+          "type": "mouseup",
+          "button": 3,
+          "trusted": true,
+          "time": 1797925398.513556
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 2,
+          "type": "auxclick",
+          "button": 3,
+          "trusted": true,
+          "time": 1797925398.5153532
+        },
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 1,
+          "persisted": false,
+          "time": 1797925398.6319401
+        },
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 2,
+          "persisted": false,
+          "time": 1797925399.768779
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 2,
+          "type": "mousedown",
+          "button": 4,
+          "trusted": true,
+          "time": 1797925400.839444
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 2,
+          "type": "auxclick",
+          "button": 4,
+          "trusted": true,
+          "time": 1797925400.98399
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 2,
+          "type": "mouseup",
+          "button": 4,
+          "trusted": true,
+          "time": 1797925400.983874
+        },
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 3,
+          "persisted": false,
+          "time": 1797925402.081408
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 3,
+          "type": "mousedown",
+          "button": 3,
+          "trusted": true,
+          "time": 1797925403.655555
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 3,
+          "type": "mouseup",
+          "button": 3,
+          "trusted": true,
+          "time": 1797925403.793962
+        },
+        {
+          "kind": "side-button",
+          "browser": "chrome",
+          "step": 3,
+          "type": "auxclick",
+          "button": 3,
+          "trusted": true,
+          "time": 1797925403.7942111
+        },
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 2,
+          "persisted": true,
+          "time": 1797925403.816857
+        },
+        {
+          "kind": "pageshow",
+          "browser": "chrome",
+          "step": 3,
+          "persisted": false,
+          "time": 1797925404.69579
+        }
+      ],
+      "user_reported_back_and_forward_navigation": true,
+      "correlated_back_navigation": true,
+      "correlated_forward_navigation": false,
+      "forward_evidence": "Trusted button 4 events on page 2; later page 3 navigation is not uniquely attributable to that button."
+    },
+    "safari": {
+      "text_result": {
+        "kind": "text",
+        "browser": "safari",
+        "step": 3,
+        "value": "가나abc가나abc가나abc",
+        "match": true,
+        "time": 1797925672.156039
+      },
+      "requested_rounds": 3,
+      "actual_rounds": 3,
+      "matches_actual_round_count": true,
+      "side_button_and_navigation_events": [
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 1,
+          "persisted": false,
+          "time": 1797925522.046548
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 2,
+          "persisted": false,
+          "time": 1797925603.432037
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 3,
+          "persisted": false,
+          "time": 1797925607.1620638
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 2,
+          "persisted": true,
+          "time": 1797925677.871799
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 3,
+          "persisted": false,
+          "time": 1797925678.979359
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 2,
+          "persisted": true,
+          "time": 1797925679.3381429
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 1,
+          "persisted": false,
+          "time": 1797925679.6849658
+        },
+        {
+          "kind": "pageshow",
+          "browser": "safari",
+          "step": 2,
+          "persisted": false,
+          "time": 1797925680.177675
+        }
+      ],
+      "user_reported_back_and_forward_navigation": true,
+      "correlated_back_navigation": true,
+      "correlated_forward_navigation": false,
+      "forward_evidence": "No forward input in the Mac receiver log during the Safari trial. User reported success; navigation alone does not identify the input.",
+      "back_evidence": "Mac received three back report pairs during the Safari trial, with matching backward pageshow transitions."
+    }
+  },
+  "windows_capture": {
+    "physical_language_taps": 17,
+    "sent_language_taps": 15,
+    "sent_back_pairs": 5,
+    "sent_forward_pairs": 1,
+    "screen_enter_count": 22,
+    "screen_leave_count": 22,
+    "remote_region_release_count": 125
+  },
+  "mac_receiver": {
+    "language_down_count": 15,
+    "language_up_count": 15,
+    "back_down_count": 5,
+    "back_up_count": 5,
+    "forward_down_count": 1,
+    "forward_up_count": 1,
+    "side_reports": [
+      {
+        "time_utc": "2026-12-22T07:43:18Z",
+        "event": "button(back, 1)"
+      },
+      {
+        "time_utc": "2026-12-22T07:43:18Z",
+        "event": "button(back, 0)"
+      },
+      {
+        "time_utc": "2026-12-22T07:43:20Z",
+        "event": "button(forward, 1)"
+      },
+      {
+        "time_utc": "2026-12-22T07:43:20Z",
+        "event": "button(forward, 0)"
+      },
+      {
+        "time_utc": "2026-12-22T07:43:23Z",
+        "event": "button(back, 1)"
+      },
+      {
+        "time_utc": "2026-12-22T07:43:23Z",
+        "event": "button(back, 0)"
+      },
+      {
+        "time_utc": "2026-12-22T07:47:57Z",
+        "event": "button(back, 1)"
+      },
+      {
+        "time_utc": "2026-12-22T07:47:57Z",
+        "event": "button(back, 0)"
+      },
+      {
+        "time_utc": "2026-12-22T07:47:59Z",
+        "event": "button(back, 1)"
+      },
+      {
+        "time_utc": "2026-12-22T07:47:59Z",
+        "event": "button(back, 0)"
+      },
+      {
+        "time_utc": "2026-12-22T07:47:59Z",
+        "event": "button(back, 1)"
+      },
+      {
+        "time_utc": "2026-12-22T07:47:59Z",
+        "event": "button(back, 0)"
+      }
+    ],
+    "left_barrier_crossed_count": 125,
+    "enter_left_messages": 310,
+    "leave_messages": 13
+  },
+  "boundary_user_report": "Bidirectional screen movement worked; user reported no noticeable bounce in the final trial.",
+  "boundary_log_caveat": "Repeated releases and Enter messages were observed. Messages can include retries; counts do not measure distinct handoffs or establish long-term stability.",
+  "restoration": {
+    "mac_trial_daemon_exited": true,
+    "mac_helper_socket_removed": true,
+    "windows_trial_daemon_exited": true,
+    "windows_trial_udp_released": true,
+    "old_input_leap_tcp_24800_established_on_both_hosts": true
+  }
+}
