@@ -97,6 +97,16 @@ pub use ashpd::WindowIdentifierType as WindowIdentifier;
 pub enum WindowIdentifier {}
 
 impl InputEmulation {
+    /// Isolated keyboard-only test connection, with no pointer event source or capture.
+    #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+    pub async fn new_vhid_keyboard_probe() -> Result<Self, EmulationCreationError> {
+        Ok(Self {
+            emulation: Box::new(macos_vhid::MacOsVhid::keyboard_probe().await?),
+            handles: HashSet::new(),
+            pressed_keys: HashMap::new(),
+        })
+    }
+
     async fn with_backend(
         backend: Backend,
         _window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,

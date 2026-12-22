@@ -8,5 +8,6 @@ mod dns;
 mod emulation;
 pub mod emulation_test;
 mod ime_remap;
+pub mod ime_wire_probe;
 mod listen;
 pub mod service;

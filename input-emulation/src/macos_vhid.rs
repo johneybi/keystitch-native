@@ -80,7 +80,7 @@ impl Pressed {
 }
 
 pub(crate) struct MacOsVhid {
-    pointer: MacOSEmulation,
+    pointer: Option<MacOSEmulation>,
     socket: Option<UnixStream>,
     pressed: Pressed,
     last_report: Option<[u8; REPORT_SIZE]>,
@@ -88,7 +88,16 @@ pub(crate) struct MacOsVhid {
 }
 impl MacOsVhid {
     pub(crate) async fn new(fn_f19_switch: bool) -> Result<Self, EmulationCreationError> {
-        let pointer = MacOSEmulation::new()?;
+        let pointer = Some(MacOSEmulation::new()?);
+        Self::with_pointer(fn_f19_switch, pointer).await
+    }
+    pub(crate) async fn keyboard_probe() -> Result<Self, EmulationCreationError> {
+        Self::with_pointer(true, None).await
+    }
+    async fn with_pointer(
+        fn_f19_switch: bool,
+        pointer: Option<MacOSEmulation>,
+    ) -> Result<Self, EmulationCreationError> {
         let stream = connect_helper().await?;
         Ok(Self {
             pointer,
@@ -206,7 +215,10 @@ impl Emulation for MacOsVhid {
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         match event {
-            Event::Pointer(_) => self.pointer.consume(event, handle).await,
+            Event::Pointer(_) => match self.pointer.as_mut() {
+                Some(pointer) => pointer.consume(event, handle).await,
+                None => Ok(()),
+            },
             Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
                 if self.fn_f19_switch && key == Linux::KeyHanguel as u32 {
                     if state == 1 {
@@ -228,14 +240,18 @@ impl Emulation for MacOsVhid {
     }
     async fn create(&mut self, handle: EmulationHandle) {
         self.pressed.0.entry(handle).or_default();
-        self.pointer.create(handle).await;
+        if let Some(pointer) = self.pointer.as_mut() {
+            pointer.create(handle).await;
+        }
     }
     async fn destroy(&mut self, handle: EmulationHandle) {
         self.pressed.0.remove(&handle);
         if let Err(e) = self.flush().await {
             log::warn!("Virtual HID release: {e}");
         }
-        self.pointer.destroy(handle).await;
+        if let Some(pointer) = self.pointer.as_mut() {
+            pointer.destroy(handle).await;
+        }
     }
     async fn terminate(&mut self) {
         self.pressed.0.clear();
@@ -243,7 +259,9 @@ impl Emulation for MacOsVhid {
             log::warn!("Virtual HID shutdown: {e}");
         }
         self.socket.take();
-        self.pointer.terminate().await;
+        if let Some(pointer) = self.pointer.as_mut() {
+            pointer.terminate().await;
+        }
     }
 }
 

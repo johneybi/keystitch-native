@@ -12,6 +12,7 @@ members = [
 
 [package]
 name = "lan-mouse"
+default-run = "lan-mouse"
 description = "Software KVM Switch / mouse & keyboard sharing software for Local Area Networks"
 version = "0.11.0"
 edition = "2021"
