@@ -371,8 +371,27 @@ const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
 
 impl Config {
     pub fn new() -> Result<Self, ConfigError> {
-        let args = Args::parse();
+        Self::from_args(Args::parse(), false)
+    }
 
+    /// Product agent uses an explicit application-owned config. Invalid files
+    /// must stop startup rather than silently dropping pairing/settings.
+    pub fn for_agent(config_path: PathBuf) -> Result<Self, ConfigError> {
+        Self::from_args(
+            Args {
+                port: None,
+                wait_for_window: false,
+                config: Some(config_path),
+                capture_backend: None,
+                emulation_backend: None,
+                cert_path: None,
+                command: Some(Command::Daemon),
+            },
+            true,
+        )
+    }
+
+    fn from_args(args: Args, strict: bool) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
         let config_path = args
             .config
@@ -397,6 +416,7 @@ impl Config {
         }
 
         let config_toml = match ConfigToml::new(&config_path) {
+            Err(e) if strict => return Err(e),
             Err(e) => {
                 log::warn!("{config_path:?}: {e}");
                 log::warn!("Continuing without config file ...");
@@ -410,7 +430,11 @@ impl Config {
             .cert_path
             .clone()
             .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
-            .unwrap_or(default_path()?.join(CERT_FILE_NAME));
+            .unwrap_or(if strict {
+                config_dir.join(CERT_FILE_NAME)
+            } else {
+                default_path()?.join(CERT_FILE_NAME)
+            });
 
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
         let watcher = RecommendedWatcher::new(
