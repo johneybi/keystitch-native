@@ -1,6 +1,6 @@
 # KeyStitch macOS Virtual HID prototype
 
-This independent Lan Mouse fork adds an opt-in `macos-vhid` emulation backend. The existing `macos` backend remains the default. All emulated keyboard reports use the Karabiner Virtual HID driver; pointer events use Lan Mouse's existing CoreGraphics implementation. The input source preference stays with macOS. The backend does not call TIS APIs, generate Unicode text, or impose a fixed delay after an input source change.
+This independent Lan Mouse fork adds an opt-in `macos-vhid` emulation backend. The existing `macos` backend remains the default. All emulated keyboard reports use the Karabiner Virtual HID driver; pointer events use Lan Mouse's existing CoreGraphics implementation. The input source preference stays with macOS. The backend does not call TIS APIs or generate Unicode text. The explicit Fn+F19 profile includes the measured first-keystroke guard described below.
 
 ## Development build
 
