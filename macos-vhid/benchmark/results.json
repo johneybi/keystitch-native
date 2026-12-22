@@ -1,0 +1,122 @@
+[
+  {
+    "browser": "safari",
+    "field": "textarea",
+    "gap_ms": 0,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912368.3393102,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "safari",
+    "field": "textarea",
+    "gap_ms": 20,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912388.344644,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "safari",
+    "field": "textarea",
+    "gap_ms": 50,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912409.851747,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "safari",
+    "field": "editable",
+    "gap_ms": 0,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912428.859925,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "safari",
+    "field": "editable",
+    "gap_ms": 20,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912448.863861,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "safari",
+    "field": "editable",
+    "gap_ms": 50,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912470.37105,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "chrome",
+    "field": "textarea",
+    "gap_ms": 0,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912504.281634,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "chrome",
+    "field": "textarea",
+    "gap_ms": 20,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912524.2880251,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "chrome",
+    "field": "textarea",
+    "gap_ms": 50,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912545.792779,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "chrome",
+    "field": "editable",
+    "gap_ms": 0,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912564.801077,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "chrome",
+    "field": "editable",
+    "gap_ms": 20,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912584.805034,
+    "driver_case_complete": true
+  },
+  {
+    "browser": "chrome",
+    "field": "editable",
+    "gap_ms": 50,
+    "rounds": 25,
+    "expected": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "actual": "가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc가나abc",
+    "timestamp_unix": 1797912606.3107798,
+    "driver_case_complete": true
+  }
+]

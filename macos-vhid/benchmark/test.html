@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><title>KeyStitch v2 · Virtual HID</title>
+<style>
+body{font:18px/1.6 -apple-system,sans-serif;max-width:840px;margin:32px auto;padding:0 24px;color:#17202c}
+textarea,[contenteditable]{display:block;width:100%;min-height:110px;box-sizing:border-box;font:inherit;padding:12px;border:1px solid #8a99aa;border-radius:8px;margin:8px 0 20px;white-space:pre-wrap}
+button,select{font:inherit;padding:6px 10px} strong{color:#1746a2} output{display:block;white-space:pre-wrap}
+</style>
+<h1>한영 전환 실험</h1>
+<button id="quick" style="font-size:23px;background:#1849ad;color:white;border:0;border-radius:8px;padding:14px 24px;margin:4px 0 12px">테스트 시작</button>
+<button id="benchmark">0/20/50ms 연속 비교 시작</button><p id="benchmarkStatus"></p><p id="quickStatus">ABC(영문) 상태에서 테스트 시작 버튼을 한 번만 눌러 주세요. 결과는 자동 기록됩니다.</p>
+<p>테스트 시작 전 메뉴 막대에서 ABC를 선택한 뒤, 입력란 중 하나를 클릭해 주세요.
+기본 패턴은 <strong>가나abc</strong>입니다. 시험 프로그램은 같은 패턴을 반복합니다.</p>
+<label>입력기 <select id="ime"><option value="apple">Apple 두벌식</option><option value="gureum">구름 두벌식</option></select></label>
+<label>전환키 <select id="mode"><option value="ctrl-space">Control+Space</option><option value="caps">Caps Lock</option><option value="lang1">LANG1</option><option value="right-command">Right Command</option><option value="f19">F19</option><option value="fn-f19">Fn+F19</option></select></label>
+<label>반복 <select id="rounds"><option value="1">1회</option><option value="3">3회</option><option value="25">25회 (50번 전환)</option></select></label>
+<label for="textarea">일반 textarea</label><textarea id="textarea" spellcheck="false" autocapitalize="off"></textarea>
+<label>contenteditable</label><div id="editable" contenteditable="true" spellcheck="false" autocapitalize="off" role="textbox" aria-label="contenteditable"></div>
+<label>전환 후 간격 <select id="gap"><option value="50">50ms</option><option value="0">0ms</option><option value="20">20ms</option><option value="100">100ms</option><option value="200">200ms</option></select></label>
+<button id="runText">가상 HID로 textarea 입력</button> <button id="runEditable">가상 HID로 contenteditable 입력</button>
+<button id="stop">시험 종료 (드라이버 해제)</button><output id="runStatus"></output>
+<button id="save">입력 결과 기록</button> <button id="clear">비우기</button><output id="result"></output>
+<hr>
+<h2>키보드와 마우스 결합</h2><p>가상 키보드가 Command · Shift · Option 중 하나를 누른 상태에서 Windows 마우스로 아래 영역을 클릭하거나 드래그하세요.</p>
+<div id="pointer" style="min-height:120px;border:1px dashed #8a99aa;padding:16px;user-select:none">마우스 테스트 영역</div><output id="pointerResult"></output>
+<script>
+const $=id=>document.getElementById(id);
+const browser = new URLSearchParams(location.search).get('browser') || 'unknown';
+$('pointer').addEventListener('mousedown', e=>{
+ if (!e.isTrusted) return;
+ const report={kind:'pointer',browser,button:e.button,command:e.metaKey,shift:e.shiftKey,option:e.altKey,control:e.ctrlKey};
+ $('pointerResult').textContent=JSON.stringify(report);
+ fetch('/result',{method:'POST',body:JSON.stringify(report),keepalive:true});
+});
+const token='__TOKEN__';
+let activeId=null, target=null, timer=null;
+const control=async(path,data={})=> {
+ const res=await fetch(path,{method:'POST',body:JSON.stringify({token,...data})});
+ if(!res.ok) throw new Error('request failed');
+ return res.json();
+};
+function heartbeat() {
+ if(!activeId)return;
+ control('/heartbeat',{id:activeId,focused:document.hasFocus() && document.activeElement===target}).catch(()=>{});
+}
+function arm(field) {
+ clearInterval(timer);
+ activeId=null;
+ target=$(field);
+ if(field==='textarea')target.value='';else target.textContent='';
+ target.focus();
+ control('/arm',{mode:$('mode').value,rounds:+$('rounds').value,gap:+$('gap').value}).then(data=>{
+   activeId=data.id; target.focus(); heartbeat();
+   timer=setInterval(heartbeat,150);
+   $('runStatus').textContent='입력 시험 요청됨. JavaScript는 입력 문자열을 생성하지 않습니다.';
+ }).catch(()=>$('runStatus').textContent='시험 요청 실패');
+}
+$('runText').onclick=()=>arm('textarea');
+$('runEditable').onclick=()=>arm('editable');
+$('stop').onclick=()=>{clearInterval(timer);activeId=null;control('/stop');$('runStatus').textContent='종료를 요청했습니다.'};
+window.addEventListener('blur', heartbeat);
+const expected = ()=>'가나abc'.repeat(Number($('rounds').value));
+async function saveResult(){
+ const wanted=expected(), results={textarea:$('textarea').value,editable:$('editable').textContent};
+ const message={browser,gap:+$('gap').value,ime:$('ime').value,mode:$('mode').value,rounds:+$('rounds').value,expected:wanted,results};
+ const result=await fetch('/result',{method:'POST',body:JSON.stringify(message)});
+ $('result').textContent=result.ok?Object.entries(results).filter(([k,v])=>v).map(([k,v])=>k+': '+([wanted,'rksk뮻'.repeat(+$('rounds').value)].includes(v)?'일치':'불일치')).join('\n'):'기록 실패';
+};
+$('save').onclick=saveResult;
+$('quick').onclick=()=>{
+ $('mode').value='fn-f19'; $('rounds').value='1'; $('gap').value='50';
+ $('editable').textContent='';
+ arm('textarea');
+ $('quickStatus').textContent='시험 중입니다. 키보드와 마우스를 건드리지 말고 3초만 기다려 주세요.';
+ setTimeout(async()=>{
+   await saveResult();
+   $('quickStatus').textContent='결과: '+($('textarea').value||'(입력 없음)')+' · 기록 완료';
+   clearInterval(timer);activeId=null;
+ },3000);
+};
+$('benchmark').onclick=async()=>{
+ if(!document.hasFocus()) return;
+ $('benchmark').disabled=true; $('mode').value='fn-f19'; $('rounds').value='25';
+ try {
+ for(const field of ['textarea','editable']) for(const gap of [0,20,50]) {
+  if(!document.hasFocus()) throw Error('focus lost');
+  $('textarea').value=''; $('editable').textContent=''; $('gap').value=String(gap);
+  $('benchmarkStatus').textContent=`${field}: ${gap}ms, 25회 입력 중`;
+  arm(field);
+  await new Promise(r=>setTimeout(r, 19000 + gap*50));
+  if(!document.hasFocus() || document.activeElement!==$(field)) throw Error('focus lost');
+  await saveResult(); clearInterval(timer); activeId=null;
+ }
+ $('benchmarkStatus').textContent='6개 비교 완료';
+ }catch(e){$('benchmarkStatus').textContent='중단: '+e.message;}
+ finally{clearInterval(timer);activeId=null; $('benchmark').disabled=false;}
+};
+$('clear').onclick=()=>{$('textarea').value='';$('editable').textContent='';$('result').textContent=''};
+</script></html>
