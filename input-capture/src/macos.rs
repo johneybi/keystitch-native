@@ -717,6 +717,7 @@ impl MacOSInputCapture {
         let run_loop = ready_rx.recv().expect("channel closed")?;
 
         let producer_state = state.clone();
+        let producer_run_loop = run_loop.clone();
         let _tap_task: tokio::task::JoinHandle<()> = tokio::task::spawn_local(async move {
             loop {
                 tokio::select! {
@@ -725,9 +726,13 @@ impl MacOSInputCapture {
                             break;
                         };
                         let mut state = producer_state.lock().await;
-                        state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
-                            log::error!("Failed to handle producer event: {e}");
-                        })
+                        if let Err(e) = state.handle_producer_event(producer_event).await {
+                            log::warn!("capture tap unavailable: {e}");
+                            // Exiting the run loop drops the event producer and
+                            // allows the daemon to rebuild the native capture.
+                            producer_run_loop.stop();
+                            break;
+                        }
                     }
                     _ = &mut tap_exit_rx => break,
                 }

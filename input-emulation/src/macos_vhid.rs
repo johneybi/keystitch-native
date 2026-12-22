@@ -213,6 +213,21 @@ async fn play_fn_f19(socket: &mut UnixStream, base: [u8; REPORT_SIZE]) -> io::Re
 
 #[async_trait]
 impl Emulation for MacOsVhid {
+    async fn health_check(&mut self) -> Result<(), EmulationError> {
+        // A repeated report changes no HID state, but its ACK tells us the
+        // privileged helper and driver are still available even while idle.
+        let mut socket = self.socket.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Virtual HID helper disconnected",
+            )
+        })?;
+        let report = self.pressed.report()?;
+        send_report(&mut socket, &report).await?;
+        self.last_report = Some(report);
+        self.socket = Some(socket);
+        Ok(())
+    }
     async fn consume(
         &mut self,
         event: Event,

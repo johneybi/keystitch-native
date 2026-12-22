@@ -212,6 +212,10 @@ impl InputEmulation {
         }
     }
 
+    pub async fn health_check(&mut self) -> Result<(), EmulationError> {
+        self.emulation.health_check().await
+    }
+
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
         if self.handles.insert(handle) {
             self.pressed_keys.insert(handle, HashSet::new());
@@ -311,6 +315,9 @@ impl InputEmulation {
 
 #[async_trait]
 trait Emulation: Send {
+    async fn health_check(&mut self) -> Result<(), EmulationError> {
+        Ok(())
+    }
     async fn consume(
         &mut self,
         event: Event,

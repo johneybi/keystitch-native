@@ -17,7 +17,11 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::{connect::LanMouseConnection, handoff::OutgoingHandoff, ime_remap::ImeRemap};
+use crate::{
+    connect::{LanMouseConnection, LanMouseConnectionError},
+    handoff::OutgoingHandoff,
+    ime_remap::ImeRemap,
+};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -232,16 +236,25 @@ impl CaptureTask {
                 _ = self.cancellation_token.cancelled() => return,
             }
         }
+        let mut retry_delay = Duration::from_secs(1);
         loop {
+            let started = Instant::now();
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
+            if started.elapsed() > Duration::from_secs(30) {
+                retry_delay = Duration::from_secs(1);
+            }
+            let retry = cfg!(any(windows, target_os = "macos"));
+            let deadline = tokio::time::Instant::now() + retry_delay;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
             loop {
                 tokio::select! {
+                    _ = tokio::time::sleep_until(deadline), if retry => break,
                     r = self.request_rx.recv() => match r.expect("channel closed") {
-                        CaptureRequest::Reenable => break,
+                        CaptureRequest::Reenable => { retry_delay = Duration::from_secs(1); break; },
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
-                        CaptureRequest::Destroy(h) => self.remove_capture(h),
+                        CaptureRequest::Destroy(h) => { self.remove_capture(h); self.conn.forget(h); },
                         CaptureRequest::Release => { /* nothing to do */ }
                         CaptureRequest::SetImeRemap(enabled) => self.ime_remap = enabled.then(ImeRemap::default),
                         CaptureRequest::SetReleaseBind(bind) => {
@@ -287,7 +300,10 @@ impl CaptureTask {
 
     async fn create_captures(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         let captures = self.captures.clone();
-        for (handle, pos, _type) in captures {
+        for (handle, pos, capture_type) in captures {
+            if capture_type == CaptureType::Default {
+                self.conn.prepare(handle);
+            }
             tokio::select! {
                 r = capture.create(handle, pos) => r?,
                 _ = self.cancellation_token.cancelled() => return Ok(()),
@@ -302,6 +318,8 @@ impl CaptureTask {
     ) -> Result<(), InputCaptureError> {
         let mut maintenance = tokio::time::interval(Duration::from_millis(100));
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reconnect = tokio::time::interval(Duration::from_secs(2));
+        reconnect.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let deadline = self.ime_remap.as_ref().and_then(ImeRemap::deadline);
             let retry = self.handoff.deadline();
@@ -336,9 +354,14 @@ impl CaptureTask {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
                 },
+                _ = reconnect.tick() => {
+                    for &(handle, _, capture_type) in &self.captures {
+                        if capture_type == CaptureType::Default { self.conn.prepare(handle); }
+                    }
+                },
                 _ = maintenance.tick() => {
                     if let Some(handle) = self.active_client {
-                        if !self.conn.is_alive(handle) {
+                        if self.handoff.wire_serial().is_some() && !self.conn.is_alive(handle) {
                             log::warn!("releasing capture: peer connection unavailable");
                             self.release_capture(capture).await?;
                         }
@@ -381,6 +404,7 @@ impl CaptureTask {
                     CaptureRequest::Release => self.release_capture(capture).await?,
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
+                        if t == CaptureType::Default { self.conn.prepare(h); }
                         capture.create(h, p).await?;
                     }
                     CaptureRequest::Destroy(h) => {
@@ -395,6 +419,7 @@ impl CaptureTask {
                             self.release_capture(capture).await?;
                         }
                         self.closing.remove(&h);
+                        self.conn.forget(h);
                         self.remove_capture(h);
                         capture.destroy(h).await?;
                     }
@@ -486,6 +511,14 @@ impl CaptureTask {
             .send(ProtoEvent::EnterSession(pos, self.handoff.serial()), handle)
             .await
         {
+            if matches!(
+                e,
+                LanMouseConnectionError::NotConnected
+                    | LanMouseConnectionError::TargetEmulationDisabled
+            ) {
+                // The handoff timeout returns control if readiness does not arrive.
+                return Ok(());
+            }
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             self.release_capture(capture).await?;

@@ -247,6 +247,17 @@ impl ListenTask {
                     None => break
                 }}
                 event = self.emulation_proxy.event() => {
+                    // Return active control immediately if the receiving backend
+                    // fails. Any queued input belongs to those closed visits.
+                    if matches!(event, EmulationEvent::EmulationDisabled) {
+                        for (&addr, handoff) in &mut handoffs {
+                            if handoff.begin_return() {
+                                if let Some(serial) = handoff.return_notice(Instant::now()) {
+                                    self.listener.reply(addr, ProtoEvent::Leave(serial)).await;
+                                }
+                            }
+                        }
+                    }
                     self.event_tx.send(event).expect("channel closed");
                 }
                 request = self.request_rx.recv() => match request.expect("channel closed") {
@@ -411,21 +422,32 @@ impl EmulationTask {
                 _ = wait_for_termination(&mut self.request_rx, &mut self.mouse_mapping) => return,
             }
         }
+        let mut retry_delay = Duration::from_secs(1);
         loop {
+            let started = Instant::now();
             if let Err(e) = self.do_emulation().await {
                 log::warn!("input emulation exited: {e}");
             }
             if self.exit_requested.get() {
                 break;
             }
-            // wait for reenable request
+            if started.elapsed() > Duration::from_secs(30) {
+                retry_delay = Duration::from_secs(1);
+            }
+            // The native backends use silent permission/readiness checks. Avoid
+            // generating portal prompts on other platforms without user action.
+            let retry = cfg!(any(windows, target_os = "macos"));
+            let deadline = tokio::time::Instant::now() + retry_delay;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
             loop {
-                match self.request_rx.recv().await.expect("channel closed") {
-                    ProxyRequest::Reenable => break,
-                    ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::SetMouseMapping(mapping) => self.mouse_mapping = mapping,
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline), if retry => break,
+                    request = self.request_rx.recv() => match request.expect("channel closed") {
+                        ProxyRequest::Reenable => { retry_delay = Duration::from_secs(1); break; },
+                        ProxyRequest::Terminate => return,
+                        ProxyRequest::Input(..) | ProxyRequest::Remove(..) => {},
+                        ProxyRequest::SetMouseMapping(mapping) => self.mouse_mapping = mapping,
+                    }
                 }
             }
         }
@@ -477,8 +499,11 @@ impl EmulationTask {
         &mut self,
         emulation: &mut InputEmulation,
     ) -> Result<(), InputEmulationError> {
+        let mut health = tokio::time::interval(Duration::from_secs(1));
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = health.tick() => emulation.health_check().await?,
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     ProxyRequest::Input(event, addr) => {
                         let handle = match self.handles.get(&addr) {

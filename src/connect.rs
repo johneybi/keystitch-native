@@ -1,23 +1,23 @@
 use crate::client::ClientManager;
 use crate::config::local_commit;
-use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
+use lan_mouse_ipc::ClientHandle;
 use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{
     net::UdpSocket,
-    sync::Mutex,
     task::{JoinSet, spawn_local},
 };
+use tokio_util::sync::CancellationToken;
 use webrtc_dtls::{
     config::{Config, ExtendedMasterSecretType},
     conn::DTLSConn,
@@ -92,14 +92,35 @@ async fn connect_any(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerTarget {
+    ips: HashSet<IpAddr>,
+    port: u16,
+}
+
+fn active_target(manager: &ClientManager, handle: ClientHandle) -> Option<PeerTarget> {
+    let (config, state) = manager.get_state(handle)?;
+    (state.active && !state.ips.is_empty()).then_some(PeerTarget {
+        ips: state.ips,
+        port: config.port,
+    })
+}
+
+type Connection = Arc<dyn Conn + Send + Sync>;
+type Peers = Rc<RefCell<HashMap<ClientHandle, Peer>>>;
+
+struct Peer {
+    target: PeerTarget,
+    lifetime: Rc<CancellationToken>,
+    connection: Option<(SocketAddr, Connection)>,
+}
+
 pub(crate) struct LanMouseConnection {
     cert: Certificate,
     client_manager: ClientManager,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
-    connecting: Rc<Mutex<HashSet<ClientHandle>>>,
+    peers: Peers,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 }
 
 impl LanMouseConnection {
@@ -108,20 +129,65 @@ impl LanMouseConnection {
         Self {
             cert,
             client_manager,
-            conns: Default::default(),
-            connecting: Default::default(),
+            peers: Default::default(),
             recv_rx,
             recv_tx,
-            ping_response: Default::default(),
         }
     }
 
     pub(crate) fn is_alive(&self, handle: ClientHandle) -> bool {
-        self.client_manager.active_addr(handle).is_some() && self.client_manager.alive(handle)
+        self.peers
+            .borrow()
+            .get(&handle)
+            .is_some_and(|peer| peer.connection.is_some())
+            && self.client_manager.alive(handle)
     }
 
     pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
         self.recv_rx.recv().await.expect("channel closed")
+    }
+
+    /// Prepare configured peers before the cursor reaches their screen edge.
+    /// A connection has one lifetime token; obsolete tasks can never publish
+    /// status for a later client even when the numeric handle is reused.
+    pub(crate) fn prepare(&self, handle: ClientHandle) {
+        let Some(target) = active_target(&self.client_manager, handle) else {
+            return;
+        };
+        if self
+            .peers
+            .borrow()
+            .get(&handle)
+            .is_some_and(|peer| peer.target == target)
+        {
+            return;
+        }
+        self.forget(handle);
+        let lifetime = Rc::new(CancellationToken::new());
+        self.peers.borrow_mut().insert(
+            handle,
+            Peer {
+                target: target.clone(),
+                lifetime: lifetime.clone(),
+                connection: None,
+            },
+        );
+        spawn_local(run_peer(
+            self.client_manager.clone(),
+            self.cert.clone(),
+            handle,
+            target,
+            self.peers.clone(),
+            lifetime,
+            self.recv_tx.clone(),
+        ));
+    }
+
+    pub(crate) fn forget(&self, handle: ClientHandle) {
+        if let Some(peer) = self.peers.borrow_mut().remove(&handle) {
+            peer.lifetime.cancel();
+        }
+        clear_peer_status(&self.client_manager, handle);
     }
 
     pub(crate) async fn send(
@@ -129,187 +195,187 @@ impl LanMouseConnection {
         event: ProtoEvent,
         handle: ClientHandle,
     ) -> Result<(), LanMouseConnectionError> {
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        let buf = &buf[..len];
-        if let Some(addr) = self.client_manager.active_addr(handle) {
-            let conn = {
-                let conns = self.conns.lock().await;
-                conns.get(&addr).cloned()
-            };
-            if let Some(conn) = conn {
-                if !self.client_manager.alive(handle) {
-                    return Err(LanMouseConnectionError::TargetEmulationDisabled);
-                }
-                match conn.send(buf).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("client {handle} failed to send: {e}");
-                        disconnect(&self.client_manager, handle, addr, &self.conns).await;
-                        return Err(e.into());
-                    }
-                }
-                log::trace!("{event} >->->->->- {addr}");
-                return Ok(());
+        self.prepare(handle);
+        let peer = self.peers.borrow().get(&handle).and_then(|peer| {
+            peer.connection
+                .clone()
+                .map(|(addr, conn)| (addr, conn, peer.lifetime.clone()))
+        });
+        let Some((addr, conn, lifetime)) = peer else {
+            return Err(LanMouseConnectionError::NotConnected);
+        };
+        if !self.client_manager.alive(handle) {
+            return Err(LanMouseConnectionError::TargetEmulationDisabled);
+        }
+        if let Err(error) = send_event(&conn, event).await {
+            log::warn!("client {handle} failed to send: {error}");
+            if current_peer(&self.peers, handle, &lifetime) {
+                self.forget(handle);
             }
+            return Err(error);
         }
-
-        // check if we are already trying to connect
-        let mut connecting = self.connecting.lock().await;
-        if !connecting.contains(&handle) {
-            connecting.insert(handle);
-            // connect in the background
-            spawn_local(connect_to_handle(
-                self.client_manager.clone(),
-                self.cert.clone(),
-                handle,
-                self.conns.clone(),
-                self.connecting.clone(),
-                self.recv_tx.clone(),
-                self.ping_response.clone(),
-            ));
-        }
-        Err(LanMouseConnectionError::NotConnected)
+        log::trace!("{event} >->->->->- {addr}");
+        Ok(())
     }
 }
 
-async fn connect_to_handle(
-    client_manager: ClientManager,
+impl Drop for LanMouseConnection {
+    fn drop(&mut self) {
+        for peer in self.peers.borrow_mut().drain().map(|(_, peer)| peer) {
+            peer.lifetime.cancel();
+        }
+    }
+}
+
+fn current_peer(peers: &Peers, handle: ClientHandle, lifetime: &Rc<CancellationToken>) -> bool {
+    peers
+        .borrow()
+        .get(&handle)
+        .is_some_and(|peer| Rc::ptr_eq(&peer.lifetime, lifetime))
+}
+
+fn clear_peer_status(manager: &ClientManager, handle: ClientHandle) {
+    manager.set_active_addr(handle, None);
+    manager.set_alive(handle, false);
+    manager.set_peer_commit(handle, None);
+}
+
+async fn send_event(conn: &Connection, event: ProtoEvent) -> Result<(), LanMouseConnectionError> {
+    let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+    tokio::time::timeout(Duration::from_millis(500), conn.send(&buf[..len]))
+        .await
+        .map_err(|_| LanMouseConnectionError::Timeout)??;
+    Ok(())
+}
+
+async fn run_peer(
+    manager: ClientManager,
     cert: Certificate,
     handle: ClientHandle,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
-    connecting: Rc<Mutex<HashSet<ClientHandle>>>,
+    target: PeerTarget,
+    peers: Peers,
+    lifetime: Rc<CancellationToken>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-) -> Result<(), LanMouseConnectionError> {
-    log::info!("client {handle} connecting ...");
-    // sending did not work, figure out active conn.
-    if let Some(addrs) = client_manager.get_ips(handle) {
-        let port = client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
-        let addrs = addrs
-            .into_iter()
-            .map(|a| SocketAddr::new(a, port))
-            .collect::<Vec<_>>();
-        log::info!("client ({handle}) connecting ... (ips: {addrs:?})");
-        let res = connect_any(&addrs, cert).await;
-        let (conn, addr) = match res {
-            Ok(c) => c,
-            Err(e) => {
-                connecting.lock().await.remove(&handle);
-                return Err(e);
-            }
-        };
-        log::info!("client ({handle}) connected @ {addr}");
-        client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert(addr, conn.clone());
-        connecting.lock().await.remove(&handle);
-
-        // Best-effort version handshake. Send our commit hash once
-        // immediately after the DTLS handshake; the listen side
-        // mirrors a Hello back so the receive loop can populate
-        // `peer_commit`. Old peers will silently skip this event
-        // per the forward-compat handler in [`receive_loop`].
-        let (buf, len) = ProtoEvent::Hello {
-            commit: local_commit(),
-        }
-        .into();
-        if let Err(e) = conn.send(&buf[..len]).await {
-            log::debug!("hello send to {addr} failed: {e}");
-        }
-
-        // poll connection for active
-        spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
-
-        // receiver
-        spawn_local(receive_loop(
-            client_manager,
-            handle,
-            addr,
-            conn,
-            conns,
-            tx,
-            ping_response.clone(),
-        ));
-        return Ok(());
-    }
-    connecting.lock().await.remove(&handle);
-    Err(LanMouseConnectionError::NotConnected)
-}
-
-async fn ping_pong(
-    addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
-    loop {
-        let (buf, len) = ProtoEvent::Ping.into();
-
-        // send 4 pings, at least one must be answered
-        for _ in 0..4 {
-            if let Err(e) = conn.send(&buf[..len]).await {
-                log::warn!("{addr}: send error `{e}`, closing connection");
-                let _ = conn.close().await;
-                break;
+    log::info!("connecting to client {handle}");
+    let addresses: Vec<_> = target
+        .ips
+        .iter()
+        .map(|&ip| SocketAddr::new(ip, target.port))
+        .collect();
+    let result = tokio::select! {
+        _ = lifetime.cancelled() => return,
+        result = connect_any(&addresses, cert) => result,
+    };
+    let (conn, addr) = match result {
+        Ok(pair) => pair,
+        Err(_) => {
+            if current_peer(&peers, handle, &lifetime) {
+                peers.borrow_mut().remove(&handle);
+                clear_peer_status(&manager, handle);
             }
-            log::trace!("PING >->->->->- {addr}");
-
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-
-        if !ping_response.borrow_mut().remove(&addr) {
-            log::warn!("{addr} did not respond, closing connection");
-            let _ = conn.close().await;
             return;
         }
+    };
+    if !current_peer(&peers, handle, &lifetime)
+        || active_target(&manager, handle).as_ref() != Some(&target)
+    {
+        let _ = conn.close().await;
+        if current_peer(&peers, handle, &lifetime) {
+            peers.borrow_mut().remove(&handle);
+            clear_peer_status(&manager, handle);
+        }
+        return;
     }
-}
-
-async fn receive_loop(
-    client_manager: ClientManager,
-    handle: ClientHandle,
-    addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
-    tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-) {
+    peers
+        .borrow_mut()
+        .get_mut(&handle)
+        .expect("current peer")
+        .connection = Some((addr, conn.clone()));
+    manager.set_active_addr(handle, Some(addr));
+    log::info!("client {handle} connected @ {addr}");
+    // Hello is advisory and may be ignored by a legacy peer.
+    let _ = send_event(
+        &conn,
+        ProtoEvent::Hello {
+            commit: local_commit(),
+        },
+    )
+    .await;
+    let mut last_pong = Instant::now();
+    let mut ping = tokio::time::interval(Duration::from_millis(500));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buf = [0u8; MAX_EVENT_SIZE];
-    while let Ok(len) = conn.recv(&mut buf).await {
-        match ProtoEvent::decode_datagram(&buf[..len]) {
-            Ok(event) => {
-                log::trace!("{addr} <==<==<== {event}");
-                match event {
-                    ProtoEvent::Pong(b) => {
-                        client_manager.set_active_addr(handle, Some(addr));
-                        client_manager.set_alive(handle, b);
-                        ping_response.borrow_mut().insert(addr);
-                    }
-                    ProtoEvent::Hello { commit } => {
-                        client_manager.set_peer_commit(handle, Some(commit));
-                    }
-                    event => tx.send((handle, event)).expect("channel closed"),
+    loop {
+        tokio::select! {
+            _ = lifetime.cancelled() => break,
+            _ = ping.tick() => {
+                if last_pong.elapsed() > Duration::from_secs(2) || send_event(&conn, ProtoEvent::Ping).await.is_err() { break; }
+            },
+            result = conn.recv(&mut buf) => {
+                let Ok(len) = result else { break; };
+                if !current_peer(&peers, handle, &lifetime) { break; }
+                match ProtoEvent::decode_datagram(&buf[..len]) {
+                    Ok(ProtoEvent::Pong(alive)) => { last_pong = Instant::now(); manager.set_alive(handle, alive); }
+                    Ok(ProtoEvent::Hello { commit }) => manager.set_peer_commit(handle, Some(commit)),
+                    Ok(event) => { log::trace!("{addr} <==<==<== {event}"); let _ = tx.send((handle,event)); }
+                    Err(e) => log::debug!("ignoring undecodable event from {addr}: {e}"),
                 }
             }
-            // Skip undecodable datagrams without dropping the
-            // connection. Each DTLS recv is one framed message, so
-            // skipping is safe and keeps us forward-compatible with
-            // peers that send event types we don't yet know about.
-            Err(e) => log::debug!("ignoring undecodable event from {addr}: {e}"),
         }
     }
-    log::warn!("recv error");
-    disconnect(&client_manager, handle, addr, &conns).await;
+    if current_peer(&peers, handle, &lifetime) {
+        peers.borrow_mut().remove(&handle);
+        clear_peer_status(&manager, handle);
+    }
+    let _ = conn.close().await;
+    log::info!("client {handle} @ {addr} connection closed");
 }
 
-async fn disconnect(
-    client_manager: &ClientManager,
-    handle: ClientHandle,
-    addr: SocketAddr,
-    conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
-) {
-    log::warn!("client ({handle}) @ {addr} connection closed");
-    conns.lock().await.remove(&addr);
-    client_manager.set_active_addr(handle, None);
-    client_manager.set_peer_commit(handle, None);
-    let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
-    log::info!("active connections: {active:?}");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::ConfigClient,
+        crypto,
+        emulation::{Emulation, EmulationEvent},
+        listen::LanMouseListener,
+    };
+    use lan_mouse_ipc::Position;
+    use std::sync::{Mutex, RwLock};
+
+    async fn wait_until(mut predicate: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !predicate() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("connection state timed out");
+    }
+
+    #[tokio::test]
+    #[ignore = "uses authenticated loopback UDP endpoints"]
+    async fn preconnect_and_restore_after_peer_restart() {
+        tokio::task::LocalSet::new().run_until(async {
+            let local = Certificate::generate_self_signed(["test".to_owned()]).unwrap();
+            let remote = Certificate::generate_self_signed(["test".to_owned()]).unwrap();
+            let authorized = Arc::new(RwLock::new(HashMap::from([(crypto::certificate_fingerprint(&local), "test".to_owned())])));
+            let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let start = || async { LanMouseListener::new(port, remote.clone(), authorized.clone()).await.unwrap() };
+            let manager = ClientManager::default();
+            let handle = manager.add_with_config(ConfigClient { ips: HashSet::from(["127.0.0.1".parse().unwrap()]), hostname: None, port, pos: Position::Right, active: true, enter_hook: None, leave_hook: None });
+            let mut connector = LanMouseConnection::new(local, manager);
+            for serial in [1, 2] {
+                let mut emulation = Emulation::new(Some(input_emulation::Backend::Dummy), start().await, Default::default(), Arc::new(Mutex::new(None)), None);
+                assert!(matches!(emulation.event().await, EmulationEvent::EmulationEnabled));
+                connector.prepare(handle);
+                wait_until(|| connector.is_alive(handle)).await;
+                connector.send(ProtoEvent::EnterSession(lan_mouse_proto::Position::Left, serial), handle).await.unwrap();
+                assert!(matches!(tokio::time::timeout(Duration::from_secs(2), connector.recv()).await.unwrap(), (h, ProtoEvent::Ack(s)) if h == handle && s == serial));
+                emulation.terminate().await;
+                wait_until(|| !connector.is_alive(handle)).await;
+            }
+        }).await;
+    }
 }
