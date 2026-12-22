@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::ClipboardService,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -42,6 +43,7 @@ pub struct Service {
     config: Config,
     /// input capture
     capture: Capture,
+    clipboard: ClipboardService,
     /// input emulation
     emulation: Emulation,
     /// dns resolver
@@ -140,6 +142,13 @@ impl Service {
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let clipboard = ClipboardService::new(
+            config.clipboard_enabled(),
+            config.port(),
+            cert,
+            authorized_keys.clone(),
+            client_manager.clone(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -170,7 +179,7 @@ impl Service {
         let emulation = Emulation::new(
             emulation_backend,
             listener,
-            config.mouse_button_mapping(),
+            config.input_mapping(),
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
         );
@@ -182,6 +191,7 @@ impl Service {
         let service = Self {
             config,
             capture,
+            clipboard,
             emulation,
             frontend_listener,
             resolver,
@@ -218,6 +228,8 @@ impl Service {
 
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
+        let mut clipboard_refresh = tokio::time::interval(Duration::from_secs(1));
+        clipboard_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -226,6 +238,7 @@ impl Service {
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
+                _ = clipboard_refresh.tick() => self.clipboard.refresh(),
                 r = &mut shutdown => break r.expect("failed to wait for shutdown signal"),
             }
         }
@@ -233,6 +246,7 @@ impl Service {
         log::info!("terminating service ...");
         log::debug!("terminating capture ...");
         self.capture.terminate().await;
+        self.clipboard.terminate().await;
         log::debug!("terminating emulation ...");
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
@@ -321,6 +335,7 @@ impl Service {
             .map(|(c, s)| ConfigClient {
                 ips: HashSet::from_iter(c.fix_ips),
                 hostname: c.hostname,
+                peer_fingerprint: c.peer_fingerprint,
                 port: c.port,
                 pos: c.pos,
                 active: s.active,
@@ -345,6 +360,7 @@ impl Service {
             .map(|(_, c, s)| ConfigClient {
                 ips: HashSet::from_iter(c.fix_ips),
                 hostname: c.hostname,
+                peer_fingerprint: c.peer_fingerprint,
                 port: c.port,
                 pos: c.pos,
                 active: s.active,
@@ -370,8 +386,10 @@ impl Service {
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         self.capture.set_ime_remap(self.config.macos_ime_remap());
+        self.clipboard
+            .configure(self.config.clipboard_enabled(), self.port);
         self.emulation
-            .set_mouse_button_mapping(self.config.mouse_button_mapping());
+            .set_input_mapping(self.config.input_mapping());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -416,6 +434,8 @@ impl Service {
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
                     self.port = port;
+                    self.clipboard
+                        .configure(self.config.clipboard_enabled(), port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                 }
                 Err(e) => self
@@ -576,13 +596,24 @@ impl Service {
     }
 
     fn add_authorized_key(&mut self, desc: String, fp: String) {
+        if !crypto::valid_fingerprint(&fp) {
+            log::warn!("ignoring invalid authorized fingerprint");
+            return;
+        }
+        let fp = fp.to_lowercase();
         self.authorized_keys.write().expect("lock").insert(fp, desc);
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
+        let fp = fp.to_lowercase();
         self.authorized_keys.write().expect("lock").remove(&fp);
+        for (handle, config, state) in self.client_manager.get_client_states() {
+            if state.active && config.peer_fingerprint.as_deref() == Some(fp.as_str()) {
+                self.deactivate_client(handle);
+            }
+        }
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
@@ -617,6 +648,19 @@ impl Service {
     }
 
     fn activate_client(&mut self, handle: ClientHandle) {
+        if self.config.strict_pairing() || self.config.clipboard_enabled() {
+            let authorized = self
+                .client_manager
+                .get_state(handle)
+                .and_then(|(config, _)| config.peer_fingerprint)
+                .is_some_and(|fp| self.authorized_keys.read().expect("lock").contains_key(&fp));
+            if !authorized {
+                log::warn!(
+                    "client {handle} requires an authorized paired fingerprint before activation"
+                );
+                return;
+            }
+        }
         log::debug!("activating client {handle}");
 
         /* resolve dns on activate */
@@ -763,4 +807,10 @@ async fn shutdown_signal() -> io::Result<()> {
     }
     #[cfg(not(unix))]
     signal::ctrl_c().await
+}
+
+pub fn device_fingerprint(config: &Config) -> Result<String, ServiceError> {
+    Ok(crypto::certificate_fingerprint(
+        &crypto::load_or_generate_key_and_cert(config.cert_path())?,
+    ))
 }

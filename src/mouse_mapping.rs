@@ -68,6 +68,30 @@ fn valid_keys<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Linux>, 
 
 pub(crate) type MouseMappings = BTreeMap<MouseButton, MouseAction>;
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum KeyAction {
+    Key { key: Linux },
+    Disabled,
+}
+pub(crate) type KeyboardMappings = HashMap<Linux, KeyAction>;
+
+#[derive(Clone, Default)]
+pub(crate) struct InputMappings {
+    pub(crate) mouse: MouseMappings,
+    pub(crate) keyboard: KeyboardMappings,
+}
+
+fn modifier_mask(code: u32) -> u32 {
+    match Linux::try_from(code) {
+        Ok(Linux::KeyLeftShift | Linux::KeyRightShift) => 1 << 0,
+        Ok(Linux::KeyLeftCtrl | Linux::KeyRightCtrl) => 1 << 2,
+        Ok(Linux::KeyLeftAlt | Linux::KeyRightalt) => 1 << 3,
+        Ok(Linux::KeyLeftMeta | Linux::KeyRightmeta) => 1 << 6,
+        _ => 0,
+    }
+}
+
 #[derive(Debug)]
 enum HeldAction {
     Button(u32),
@@ -81,7 +105,7 @@ enum HeldAction {
 #[derive(Default)]
 pub(crate) struct MouseMapper {
     buttons: HashMap<u32, HeldAction>,
-    physical_keys: HashSet<u32>,
+    physical_keys: HashMap<u32, Option<u32>>,
     output_buttons: HashMap<u32, usize>,
     output_keys: HashMap<u32, usize>,
 }
@@ -135,7 +159,12 @@ impl MouseMapper {
         }
     }
 
-    pub(crate) fn consume(&mut self, event: Event, mapping: &MouseMappings) -> Vec<Event> {
+    pub(crate) fn consume(
+        &mut self,
+        event: Event,
+        mapping: &MouseMappings,
+        keyboard: &KeyboardMappings,
+    ) -> Vec<Event> {
         let mut output = Vec::new();
         match event {
             Event::Pointer(PointerEvent::Button {
@@ -181,13 +210,21 @@ impl MouseMapper {
             },
             Event::Pointer(PointerEvent::Button { .. }) => {}
             Event::Keyboard(KeyboardEvent::Key { time, key, state }) => {
-                let changed = if state == 0 {
-                    self.physical_keys.remove(&key)
-                } else {
-                    self.physical_keys.insert(key)
-                };
-                if changed {
-                    self.key(key, state != 0, time, &mut output);
+                if state == 0 {
+                    if let Some(Some(logical)) = self.physical_keys.remove(&key) {
+                        self.key(logical, false, time, &mut output);
+                    }
+                } else if !self.physical_keys.contains_key(&key) {
+                    let logical = match Linux::try_from(key).ok().and_then(|key| keyboard.get(&key))
+                    {
+                        Some(KeyAction::Key { key }) => Some(*key as u32),
+                        Some(KeyAction::Disabled) => None,
+                        None => Some(key),
+                    };
+                    self.physical_keys.insert(key, logical);
+                    if let Some(logical) = logical {
+                        self.key(logical, true, time, &mut output);
+                    }
                 }
             }
             Event::Keyboard(KeyboardEvent::Modifiers {
@@ -196,27 +233,19 @@ impl MouseMapper {
                 locked,
                 group,
             }) => {
-                // A physical modifier snapshot must not cancel a modifier still
-                // held by a mouse mapping. The mask matches the existing XKB-style wire format.
+                // Replace mapped physical modifier bits with the logical
+                // modifiers currently owned by either the keyboard or mouse.
+                let replaced = self
+                    .physical_keys
+                    .iter()
+                    .filter(|(physical, logical)| **logical != Some(**physical))
+                    .fold(0, |mask, (&key, _)| mask | modifier_mask(key));
                 let mapped = self
-                    .buttons
-                    .values()
-                    .filter_map(|held| match held {
-                        HeldAction::Keys(keys) => Some(keys),
-                        _ => None,
-                    })
-                    .flatten()
-                    .fold(0, |mask, key| {
-                        mask | match key {
-                            Linux::KeyLeftShift | Linux::KeyRightShift => 1 << 0,
-                            Linux::KeyLeftCtrl | Linux::KeyRightCtrl => 1 << 2,
-                            Linux::KeyLeftAlt | Linux::KeyRightalt => 1 << 3,
-                            Linux::KeyLeftMeta | Linux::KeyRightmeta => 1 << 6,
-                            _ => 0,
-                        }
-                    });
+                    .output_keys
+                    .keys()
+                    .fold(0, |mask, &key| mask | modifier_mask(key));
                 output.push(Event::Keyboard(KeyboardEvent::Modifiers {
-                    depressed: depressed | mapped,
+                    depressed: (depressed & !replaced) | mapped,
                     latched,
                     locked,
                     group,
@@ -259,26 +288,46 @@ mod tests {
             (MouseButton::Middle, MouseAction::Disabled),
         ]);
         assert_eq!(
-            mapper.consume(button(BTN_BACK, 1), &default),
+            mapper.consume(button(BTN_BACK, 1), &default, &KeyboardMappings::new()),
             [button(BTN_BACK, 1)]
         );
-        assert!(mapper.consume(button(BTN_BACK, 1), &mappings).is_empty());
+        assert!(
+            mapper
+                .consume(button(BTN_BACK, 1), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
         assert_eq!(
-            mapper.consume(button(BTN_BACK, 0), &mappings),
+            mapper.consume(button(BTN_BACK, 0), &mappings, &KeyboardMappings::new()),
             [button(BTN_BACK, 0)]
         );
         assert_eq!(
-            mapper.consume(button(BTN_BACK, 1), &mappings),
+            mapper.consume(button(BTN_BACK, 1), &mappings, &KeyboardMappings::new()),
             [button(BTN_FORWARD, 1)]
         );
-        assert!(mapper.consume(button(BTN_FORWARD, 1), &mappings).is_empty());
-        assert!(mapper.consume(button(BTN_BACK, 0), &mappings).is_empty());
+        assert!(
+            mapper
+                .consume(button(BTN_FORWARD, 1), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .consume(button(BTN_BACK, 0), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
         assert_eq!(
-            mapper.consume(button(BTN_FORWARD, 0), &mappings),
+            mapper.consume(button(BTN_FORWARD, 0), &mappings, &KeyboardMappings::new()),
             [button(BTN_FORWARD, 0)]
         );
-        assert!(mapper.consume(button(BTN_MIDDLE, 1), &mappings).is_empty());
-        assert!(mapper.consume(button(BTN_MIDDLE, 0), &mappings).is_empty());
+        assert!(
+            mapper
+                .consume(button(BTN_MIDDLE, 1), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .consume(button(BTN_MIDDLE, 0), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
     }
     #[test]
     fn shortcut_taps_once_and_preserves_a_held_keyboard_modifier() {
@@ -292,17 +341,31 @@ mod tests {
             },
         )]);
         assert_eq!(
-            mapper.consume(button(BTN_FORWARD, 1), &mappings),
+            mapper.consume(button(BTN_FORWARD, 1), &mappings, &KeyboardMappings::new()),
             [key(meta, 1), key(bracket, 1), key(bracket, 0), key(meta, 0)]
         );
-        assert!(mapper.consume(button(BTN_FORWARD, 1), &mappings).is_empty());
-        assert!(mapper.consume(button(BTN_FORWARD, 0), &mappings).is_empty());
-        assert_eq!(mapper.consume(key(meta, 1), &mappings), [key(meta, 1)]);
+        assert!(
+            mapper
+                .consume(button(BTN_FORWARD, 1), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .consume(button(BTN_FORWARD, 0), &mappings, &KeyboardMappings::new())
+                .is_empty()
+        );
         assert_eq!(
-            mapper.consume(button(BTN_FORWARD, 1), &mappings),
+            mapper.consume(key(meta, 1), &mappings, &KeyboardMappings::new()),
+            [key(meta, 1)]
+        );
+        assert_eq!(
+            mapper.consume(button(BTN_FORWARD, 1), &mappings, &KeyboardMappings::new()),
             [key(bracket, 1), key(bracket, 0)]
         );
-        assert_eq!(mapper.consume(key(meta, 0), &mappings), [key(meta, 0)]);
+        assert_eq!(
+            mapper.consume(key(meta, 0), &mappings, &KeyboardMappings::new()),
+            [key(meta, 0)]
+        );
     }
     #[test]
     fn held_mapping_survives_reload_and_releases_only_last_owner() {
@@ -313,16 +376,27 @@ mod tests {
             MouseAction::HoldKeys { keys: vec![shift] },
         )]);
         assert_eq!(
-            mapper.consume(button(BTN_BACK, 1), &mappings),
+            mapper.consume(button(BTN_BACK, 1), &mappings, &KeyboardMappings::new()),
             [key(shift, 1)]
         );
-        assert!(mapper.consume(key(shift, 1), &mappings).is_empty());
         assert!(
             mapper
-                .consume(button(BTN_BACK, 0), &MouseMappings::new())
+                .consume(key(shift, 1), &mappings, &KeyboardMappings::new())
                 .is_empty()
         );
-        assert_eq!(mapper.consume(key(shift, 0), &mappings), [key(shift, 0)]);
+        assert!(
+            mapper
+                .consume(
+                    button(BTN_BACK, 0),
+                    &MouseMappings::new(),
+                    &KeyboardMappings::new()
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            mapper.consume(key(shift, 0), &mappings, &KeyboardMappings::new()),
+            [key(shift, 0)]
+        );
     }
     #[test]
     fn config_validates_shortcut_keys_and_unknown_actions() {
@@ -339,5 +413,46 @@ mod tests {
         ] {
             assert!(toml::from_str::<MouseMappings>(invalid).is_err());
         }
+    }
+    #[test]
+    fn keyboard_modifier_mapping_respects_shared_owners_and_reload() {
+        let mut mapper = MouseMapper::default();
+        let mouse = MouseMappings::new();
+        let keyboard = KeyboardMappings::from([(
+            Linux::KeyLeftCtrl,
+            KeyAction::Key {
+                key: Linux::KeyLeftMeta,
+            },
+        )]);
+        assert_eq!(
+            mapper.consume(key(Linux::KeyLeftCtrl, 1), &mouse, &keyboard),
+            [key(Linux::KeyLeftMeta, 1)]
+        );
+        let modifiers = |depressed| {
+            Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            })
+        };
+        assert_eq!(
+            mapper.consume(modifiers(1 << 2), &mouse, &keyboard),
+            [modifiers(1 << 6)]
+        );
+        assert!(
+            mapper
+                .consume(key(Linux::KeyLeftMeta, 1), &mouse, &keyboard)
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .consume(key(Linux::KeyLeftCtrl, 0), &mouse, &KeyboardMappings::new())
+                .is_empty()
+        );
+        assert_eq!(
+            mapper.consume(key(Linux::KeyLeftMeta, 0), &mouse, &KeyboardMappings::new()),
+            [key(Linux::KeyLeftMeta, 0)]
+        );
     }
 }

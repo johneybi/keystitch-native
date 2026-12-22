@@ -46,6 +46,9 @@ pub(crate) enum ListenEvent {
     Rejected {
         fingerprint: String,
     },
+    Closed {
+        addr: SocketAddr,
+    },
 }
 
 pub(crate) struct LanMouseListener {
@@ -55,6 +58,7 @@ pub(crate) struct LanMouseListener {
     conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
 }
 
 type VerifyPeerCertificateFn = Arc<
@@ -183,6 +187,7 @@ impl LanMouseListener {
             listen_task,
             port_changed,
             request_port_change,
+            authorized_keys,
         })
     }
 
@@ -201,6 +206,26 @@ impl LanMouseListener {
             let _ = conn.close().await;
         }
         self.listen_tx.close();
+    }
+
+    pub(crate) fn is_authorized(&self, fingerprint: &str) -> bool {
+        self.authorized_keys
+            .read()
+            .expect("lock")
+            .contains_key(fingerprint)
+    }
+
+    pub(crate) async fn disconnect(&self, addr: SocketAddr) {
+        let conn = self
+            .conns
+            .lock()
+            .await
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|(_, c)| c.clone());
+        if let Some(conn) = conn {
+            let _ = conn.close().await;
+        }
     }
 
     pub(crate) async fn reply(&self, addr: SocketAddr, event: ProtoEvent) {
@@ -274,10 +299,14 @@ async fn read_loop(
     }
     log::info!("dtls client disconnected {addr:?}");
     let mut conns = conns.lock().await;
-    let index = conns
+    if let Some(index) = conns
         .iter()
-        .position(|(a, _)| *a == addr)
-        .expect("connection not found");
-    conns.remove(index);
+        .position(|(a, c)| *a == addr && Arc::ptr_eq(c, &conn))
+    {
+        conns.remove(index);
+    }
+    if !conns.iter().any(|(a, _)| *a == addr) {
+        let _ = dtls_tx.send(ListenEvent::Closed { addr });
+    }
     Ok(())
 }

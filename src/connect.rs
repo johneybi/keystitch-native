@@ -1,5 +1,5 @@
 use crate::client::ClientManager;
-use crate::config::local_commit;
+use crate::{config::local_commit, crypto};
 use lan_mouse_ipc::ClientHandle;
 use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -46,6 +46,7 @@ const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 async fn connect(
     addr: SocketAddr,
     cert: Certificate,
+    fingerprint: Option<String>,
 ) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
     log::info!("connecting to {addr} ...");
     let conn = Arc::new(
@@ -57,7 +58,26 @@ async fn connect(
     let config = Config {
         certificates: vec![cert],
         server_name: "ignored".to_owned(),
-        insecure_skip_verify: true,
+        insecure_skip_verify: true, // self-signed device certificates are verified by fingerprint below
+        verify_peer_certificate: fingerprint.map(|expected| {
+            let verifier: Arc<
+                dyn Fn(
+                        &[Vec<u8>],
+                        &[rustls::pki_types::CertificateDer<'static>],
+                    ) -> Result<(), webrtc_dtls::Error>
+                    + Send
+                    + Sync,
+            > = Arc::new(move |certificates, _| {
+                if certificates.first().is_some_and(|cert| {
+                    crypto::generate_fingerprint(cert).eq_ignore_ascii_case(&expected)
+                }) {
+                    Ok(())
+                } else {
+                    Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+                }
+            });
+            verifier
+        }),
         extended_master_secret: ExtendedMasterSecretType::Require,
         ..Default::default()
     };
@@ -74,10 +94,11 @@ async fn connect(
 async fn connect_any(
     addrs: &[SocketAddr],
     cert: Certificate,
+    fingerprint: Option<String>,
 ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), LanMouseConnectionError> {
     let mut joinset = JoinSet::new();
     for &addr in addrs {
-        joinset.spawn_local(connect(addr, cert.clone()));
+        joinset.spawn_local(connect(addr, cert.clone(), fingerprint.clone()));
     }
     loop {
         match joinset.join_next().await {
@@ -96,6 +117,7 @@ async fn connect_any(
 struct PeerTarget {
     ips: HashSet<IpAddr>,
     port: u16,
+    fingerprint: Option<String>,
 }
 
 fn active_target(manager: &ClientManager, handle: ClientHandle) -> Option<PeerTarget> {
@@ -103,6 +125,7 @@ fn active_target(manager: &ClientManager, handle: ClientHandle) -> Option<PeerTa
     (state.active && !state.ips.is_empty()).then_some(PeerTarget {
         ips: state.ips,
         port: config.port,
+        fingerprint: config.peer_fingerprint,
     })
 }
 
@@ -265,7 +288,7 @@ async fn run_peer(
         .collect();
     let result = tokio::select! {
         _ = lifetime.cancelled() => return,
-        result = connect_any(&addresses, cert) => result,
+        result = connect_any(&addresses, cert, target.fingerprint.clone()) => result,
     };
     let (conn, addr) = match result {
         Ok(pair) => pair,
@@ -364,7 +387,7 @@ mod tests {
             let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
             let start = || async { LanMouseListener::new(port, remote.clone(), authorized.clone()).await.unwrap() };
             let manager = ClientManager::default();
-            let handle = manager.add_with_config(ConfigClient { ips: HashSet::from(["127.0.0.1".parse().unwrap()]), hostname: None, port, pos: Position::Right, active: true, enter_hook: None, leave_hook: None });
+            let handle = manager.add_with_config(ConfigClient { ips: HashSet::from(["127.0.0.1".parse().unwrap()]), hostname: None, peer_fingerprint: Some(crypto::certificate_fingerprint(&remote)), port, pos: Position::Right, active: true, enter_hook: None, leave_hook: None });
             let mut connector = LanMouseConnection::new(local, manager);
             for serial in [1, 2] {
                 let mut emulation = Emulation::new(Some(input_emulation::Backend::Dummy), start().await, Default::default(), Arc::new(Mutex::new(None)), None);

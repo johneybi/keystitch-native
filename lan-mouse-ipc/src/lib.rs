@@ -132,6 +132,9 @@ impl TryFrom<&str> for Position {
 pub struct ClientConfig {
     /// hostname of this client
     pub hostname: Option<String>,
+    /// SHA-256 certificate fingerprint expected for this outgoing device.
+    #[serde(default)]
+    pub peer_fingerprint: Option<String>,
     /// fix ips, determined by the user
     pub fix_ips: Vec<IpAddr>,
     /// both active_addr and addrs can be None / empty so port needs to be stored seperately
@@ -149,6 +152,7 @@ impl Default for ClientConfig {
         Self {
             port: DEFAULT_PORT,
             hostname: Default::default(),
+            peer_fingerprint: None,
             fix_ips: Default::default(),
             pos: Default::default(),
             cmd: None,

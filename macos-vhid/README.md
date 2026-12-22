@@ -34,7 +34,7 @@ One root-owned helper listens at `/var/run/keystitch-vhid.sock`. The socket is m
 - Each accepted report receives byte `1`. An ACK means the local dispatcher accepted the report, with no guarantee of foreground IME composition or hardware completion.
 - An empty snapshot releases all keys. Local I/O errors close the connection. A 32-key overflow fails closed. Removing a remote handle preserves keys still held by another handle.
 
-This prototype is foreground-only and one-client-at-a-time. Productization still requires managed helper startup, signed packaging and a recovery/watchdog design. Secure Input and compound modifiers with CGEvent pointer actions need real-device tests. Window-edge behavior, Windows key remapping, clipboard, mouse side buttons and Windows/Mac end-to-end testing remain outside this code change.
+The initial foreground probe serves one client at a time. The managed startup and recovery path is described below. Public distribution still requires signed packaging. Secure Input and compound modifiers with CGEvent pointer actions need real-device tests. Window-edge behavior, Windows key remapping, clipboard, mouse side buttons and Windows/Mac end-to-end testing remain outside this code change.
 
 ## IME latency benchmark
 

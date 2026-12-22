@@ -1,5 +1,5 @@
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
-use crate::mouse_mapping::{MouseMapper, MouseMappings};
+use crate::mouse_mapping::{InputMappings, MouseMapper};
 use crate::{
     config::local_commit,
     handoff::{EnterAction, IncomingHandoff},
@@ -76,7 +76,7 @@ enum EmulationRequest {
     Reenable,
     Release(SocketAddr),
     ChangePort(u16),
-    SetMouseMapping(MouseMappings),
+    SetInputMapping(InputMappings),
     Terminate,
 }
 
@@ -84,12 +84,12 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
-        mouse_mapping: MouseMappings,
+        input_mapping: InputMappings,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
         let emulation_proxy =
-            EmulationProxy::new(backend, mouse_mapping, window_id, notify_startup);
+            EmulationProxy::new(backend, input_mapping, window_id, notify_startup);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -118,9 +118,9 @@ impl Emulation {
             .expect("channel closed");
     }
 
-    pub(crate) fn set_mouse_button_mapping(&self, mapping: MouseMappings) {
+    pub(crate) fn set_input_mapping(&self, mapping: InputMappings) {
         self.request_tx
-            .send(EmulationRequest::SetMouseMapping(mapping))
+            .send(EmulationRequest::SetInputMapping(mapping))
             .expect("channel closed");
     }
 
@@ -157,12 +157,14 @@ impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         let mut handoffs: HashMap<SocketAddr, IncomingHandoff> = HashMap::new();
+        let mut authenticated: HashMap<SocketAddr, String> = HashMap::new();
         let mut last_response = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
                     Some(ListenEvent::Msg { event, addr }) => {
+                        if !authenticated.get(&addr).is_some_and(|fp| self.listener.is_authorized(fp)) { continue; }
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         last_response.insert(addr, Instant::now());
                         match event {
@@ -234,9 +236,18 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        authenticated.insert(addr, fingerprint.clone());
                         handoffs.remove(&addr);
                         self.emulation_proxy.remove(addr);
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
+                    }
+                    Some(ListenEvent::Closed { addr }) => {
+                        if authenticated.remove(&addr).is_some() {
+                            last_response.remove(&addr);
+                            handoffs.remove(&addr);
+                            self.emulation_proxy.remove(addr);
+                            self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                        }
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
                         if rejected_connections.insert(fingerprint.clone(), Instant::now())
@@ -263,7 +274,7 @@ impl ListenTask {
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
-                    EmulationRequest::SetMouseMapping(mapping) => self.emulation_proxy.set_mouse_mapping(mapping),
+                    EmulationRequest::SetInputMapping(mapping) => self.emulation_proxy.set_input_mapping(mapping),
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release(addr) => {
                         if let Some(handoff) = handoffs.get_mut(&addr) {
@@ -283,6 +294,15 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    let revoked: Vec<_> = authenticated.iter().filter_map(|(&addr, fp)| (!self.listener.is_authorized(fp)).then_some(addr)).collect();
+                    for addr in revoked {
+                        authenticated.remove(&addr);
+                        handoffs.remove(&addr);
+                        last_response.remove(&addr);
+                        self.emulation_proxy.remove(addr);
+                        self.listener.disconnect(addr).await;
+                        self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                    }
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(2) {
                             log::warn!("releasing keys: {addr} not responding!");
@@ -315,7 +335,7 @@ pub(crate) struct EmulationProxy {
 enum ProxyRequest {
     Input(Event, SocketAddr),
     Remove(SocketAddr),
-    SetMouseMapping(MouseMappings),
+    SetInputMapping(InputMappings),
     Terminate,
     Reenable,
 }
@@ -323,7 +343,7 @@ enum ProxyRequest {
 impl EmulationProxy {
     fn new(
         backend: Option<input_emulation::Backend>,
-        mouse_mapping: MouseMappings,
+        input_mapping: InputMappings,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
@@ -337,7 +357,7 @@ impl EmulationProxy {
             request_rx,
             event_tx,
             handles: Default::default(),
-            mouse_mapping,
+            input_mapping,
             mouse_states: Default::default(),
             next_id: 0,
             window_id,
@@ -373,9 +393,9 @@ impl EmulationProxy {
         }
     }
 
-    fn set_mouse_mapping(&self, mapping: MouseMappings) {
+    fn set_input_mapping(&self, mapping: InputMappings) {
         self.request_tx
-            .send(ProxyRequest::SetMouseMapping(mapping))
+            .send(ProxyRequest::SetInputMapping(mapping))
             .expect("channel closed");
     }
 
@@ -406,7 +426,7 @@ struct EmulationTask {
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
     handles: HashMap<SocketAddr, EmulationHandle>,
-    mouse_mapping: MouseMappings,
+    input_mapping: InputMappings,
     mouse_states: HashMap<EmulationHandle, MouseMapper>,
     next_id: EmulationHandle,
     window_id: Arc<Mutex<Option<input_emulation::WindowIdentifier>>>,
@@ -419,7 +439,7 @@ impl EmulationTask {
             tokio::select! {
                 _ = startup.cancelled() => {}
                 // emulation is not active yet -> other requests are ignored
-                _ = wait_for_termination(&mut self.request_rx, &mut self.mouse_mapping) => return,
+                _ = wait_for_termination(&mut self.request_rx, &mut self.input_mapping) => return,
             }
         }
         let mut retry_delay = Duration::from_secs(1);
@@ -446,7 +466,7 @@ impl EmulationTask {
                         ProxyRequest::Reenable => { retry_delay = Duration::from_secs(1); break; },
                         ProxyRequest::Terminate => return,
                         ProxyRequest::Input(..) | ProxyRequest::Remove(..) => {},
-                        ProxyRequest::SetMouseMapping(mapping) => self.mouse_mapping = mapping,
+                        ProxyRequest::SetInputMapping(mapping) => self.input_mapping = mapping,
                     }
                 }
             }
@@ -458,7 +478,7 @@ impl EmulationTask {
         let mut emulation = tokio::select! {
             r = InputEmulation::new(self.backend, self.window_id.clone()) => r?,
             // allow termination event while requesting input emulation
-            _ = wait_for_termination(&mut self.request_rx, &mut self.mouse_mapping) => return Ok(()),
+            _ = wait_for_termination(&mut self.request_rx, &mut self.input_mapping) => return Ok(()),
         };
 
         // used to send enabled and disabled events
@@ -489,7 +509,7 @@ impl EmulationTask {
         for handle in self.handles.values() {
             tokio::select! {
                 _ = emulation.create(*handle) => {},
-                _ = wait_for_termination(&mut self.request_rx, &mut self.mouse_mapping) => return Ok(()),
+                _ = wait_for_termination(&mut self.request_rx, &mut self.input_mapping) => return Ok(()),
             }
         }
         Ok(())
@@ -518,7 +538,7 @@ impl EmulationTask {
                         };
                         match event {
                             Event::Pointer(PointerEvent::Button { .. }) | Event::Keyboard(_) => {
-                                let events = self.mouse_states.entry(handle).or_default().consume(event, &self.mouse_mapping);
+                                let events = self.mouse_states.entry(handle).or_default().consume(event, &self.input_mapping.mouse, &self.input_mapping.keyboard);
                                 for event in events { emulation.consume(event, handle).await?; }
                             }
                             _ => emulation.consume(event, handle).await?,
@@ -530,7 +550,7 @@ impl EmulationTask {
                             emulation.destroy(handle).await;
                         }
                     }
-                    ProxyRequest::SetMouseMapping(mapping) => self.mouse_mapping = mapping,
+                    ProxyRequest::SetInputMapping(mapping) => self.input_mapping = mapping,
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable => continue,
                 },
@@ -548,13 +568,13 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
-async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>, mouse_mapping: &mut MouseMappings) {
+async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>, input_mapping: &mut InputMappings) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
             ProxyRequest::Remove(_) => continue,
-            ProxyRequest::SetMouseMapping(mapping) => *mouse_mapping = mapping,
+            ProxyRequest::SetInputMapping(mapping) => *input_mapping = mapping,
             ProxyRequest::Reenable => continue,
         }
     }
@@ -644,7 +664,7 @@ mod handoff_transport_tests {
                     let mut emulation = Emulation::new(
                         Some(input_emulation::Backend::Dummy),
                         listener,
-                        MouseMappings::new(),
+                        InputMappings::default(),
                         Arc::new(Mutex::new(None)),
                         None,
                     );

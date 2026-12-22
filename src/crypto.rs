@@ -18,6 +18,15 @@ pub enum Error {
     Dtls(#[from] webrtc_dtls::Error),
 }
 
+pub(crate) fn valid_fingerprint(value: &str) -> bool {
+    let mut parts = value.split(':');
+    (0..32).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) && parts.next().is_none()
+}
+
 pub fn generate_fingerprint(cert: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(cert);

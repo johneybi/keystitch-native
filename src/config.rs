@@ -1,6 +1,6 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
-use crate::mouse_mapping::MouseMappings;
+use crate::mouse_mapping::{InputMappings, KeyboardMappings, MouseMappings};
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
@@ -69,6 +69,8 @@ struct ConfigToml {
     release_bind: Option<Vec<scancode::Linux>>,
     macos_ime_remap: Option<bool>,
     mouse_button_mapping: Option<MouseMappings>,
+    keyboard_mapping: Option<KeyboardMappings>,
+    clipboard_enabled: Option<bool>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -77,6 +79,7 @@ struct ConfigToml {
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
 struct TomlClient {
     hostname: Option<String>,
+    peer_fingerprint: Option<String>,
     host_name: Option<String>,
     ips: Option<Vec<IpAddr>>,
     port: Option<u16>,
@@ -87,6 +90,46 @@ struct TomlClient {
 }
 
 impl ConfigToml {
+    fn validate(&self, strict: bool) -> Result<(), ConfigError> {
+        for client in self.clients.iter().flatten() {
+            if let Some(fp) = &client.peer_fingerprint {
+                if !crate::crypto::valid_fingerprint(fp) {
+                    return Err(ConfigError::InvalidPairing(
+                        "peer fingerprint must be 32 hexadecimal bytes separated by colons".into(),
+                    ));
+                }
+                if client.activate_on_startup.unwrap_or(false)
+                    && (strict || self.clipboard_enabled.unwrap_or(false))
+                    && !self
+                        .authorized_fingerprints
+                        .as_ref()
+                        .is_some_and(|keys| keys.keys().any(|key| key.eq_ignore_ascii_case(fp)))
+                {
+                    return Err(ConfigError::InvalidPairing(
+                        "active peer_fingerprint must also be in authorized_fingerprints".into(),
+                    ));
+                }
+            } else if (strict || self.clipboard_enabled.unwrap_or(false))
+                && client.activate_on_startup.unwrap_or(false)
+            {
+                return Err(ConfigError::InvalidPairing(
+                    "every active outgoing device needs a peer_fingerprint".into(),
+                ));
+            }
+        }
+        if self
+            .authorized_fingerprints
+            .iter()
+            .flat_map(|keys| keys.keys())
+            .any(|fp| !crate::crypto::valid_fingerprint(fp))
+        {
+            return Err(ConfigError::InvalidPairing(
+                "invalid authorized fingerprint".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn new(path: &Path) -> Result<ConfigToml, ConfigError> {
         let config = fs::read_to_string(path)?;
         Ok(toml::from_str::<_>(&config)?)
@@ -136,6 +179,8 @@ pub enum Command {
     Cli(CliArgs),
     /// run in daemon mode
     Daemon,
+    /// Print or create the local device certificate fingerprint for pairing.
+    Fingerprint,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -287,6 +332,7 @@ pub struct Config {
     config_dir: PathBuf,
     /// the (optional) toml config and it's path
     config_toml: Option<ConfigToml>,
+    strict: bool,
     /// filesystem watcher
     watcher: notify::RecommendedWatcher,
     /// channel for filesystem events
@@ -297,6 +343,7 @@ pub struct Config {
 pub struct ConfigClient {
     pub ips: HashSet<IpAddr>,
     pub hostname: Option<String>,
+    pub peer_fingerprint: Option<String>,
     pub port: u16,
     pub pos: Position,
     pub active: bool,
@@ -310,12 +357,14 @@ impl From<TomlClient> for ConfigClient {
         let enter_hook = toml.enter_hook;
         let leave_hook = toml.leave_hook;
         let hostname = toml.hostname;
+        let peer_fingerprint = toml.peer_fingerprint.map(|fp| fp.to_lowercase());
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
         let pos = toml.position.unwrap_or_default();
         Self {
             ips,
             hostname,
+            peer_fingerprint,
             port,
             pos,
             active,
@@ -328,6 +377,7 @@ impl From<TomlClient> for ConfigClient {
 impl From<ConfigClient> for TomlClient {
     fn from(client: ConfigClient) -> Self {
         let hostname = client.hostname;
+        let peer_fingerprint = client.peer_fingerprint;
         let host_name = None;
         let mut ips = client.ips.into_iter().collect::<Vec<_>>();
         ips.sort();
@@ -343,6 +393,7 @@ impl From<ConfigClient> for TomlClient {
         let leave_hook = client.leave_hook;
         Self {
             hostname,
+            peer_fingerprint,
             host_name,
             ips,
             port,
@@ -356,6 +407,8 @@ impl From<ConfigClient> for TomlClient {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid pairing configuration: {0}")]
+    InvalidPairing(String),
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
@@ -422,7 +475,10 @@ impl Config {
                 log::warn!("Continuing without config file ...");
                 None
             }
-            Ok(c) => Some(c),
+            Ok(c) => {
+                c.validate(strict)?;
+                Some(c)
+            }
         };
 
         // --cert-path <file> overrules default location
@@ -449,6 +505,7 @@ impl Config {
             config_path,
             config_dir,
             config_toml,
+            strict,
             watcher,
             watch_rx,
         };
@@ -494,12 +551,26 @@ impl Config {
         &self.config_path
     }
 
+    pub(crate) fn strict_pairing(&self) -> bool {
+        self.strict
+    }
+
+    pub(crate) fn clipboard_enabled(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard_enabled)
+            .unwrap_or(false)
+    }
+
     /// public key fingerprints authorized for connection
     pub fn authorized_fingerprints(&self) -> HashMap<String, String> {
         self.config_toml
             .as_ref()
             .and_then(|c| c.authorized_fingerprints.clone())
             .unwrap_or_default()
+            .into_iter()
+            .map(|(fp, name)| (fp.to_lowercase(), name))
+            .collect()
     }
 
     /// path to certificate
@@ -554,11 +625,19 @@ impl Config {
     }
 
     /// Mouse actions applied to remote input on this receiving computer.
-    pub(crate) fn mouse_button_mapping(&self) -> MouseMappings {
-        self.config_toml
-            .as_ref()
-            .and_then(|c| c.mouse_button_mapping.clone())
-            .unwrap_or_default()
+    pub(crate) fn input_mapping(&self) -> InputMappings {
+        InputMappings {
+            mouse: self
+                .config_toml
+                .as_ref()
+                .and_then(|c| c.mouse_button_mapping.clone())
+                .unwrap_or_default(),
+            keyboard: self
+                .config_toml
+                .as_ref()
+                .and_then(|c| c.keyboard_mapping.clone())
+                .unwrap_or_default(),
+        }
     }
 
     /// release bind for returning control to the host
@@ -571,9 +650,6 @@ impl Config {
 
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
-        if clients.is_empty() {
-            return;
-        }
         if self.config_toml.is_none() {
             self.config_toml = Some(Default::default());
         }
@@ -606,6 +682,10 @@ impl Config {
         let mut changed = false;
         match toml_edit::de::from_document::<ConfigToml>(current_config) {
             Ok(current_config) => {
+                if let Err(e) = current_config.validate(self.strict) {
+                    log::warn!("invalid configuration reload: {e}");
+                    return Ok(false);
+                }
                 changed = self
                     .config_toml
                     .as_ref()
@@ -666,5 +746,18 @@ mod mouse_mapping_config_tests {
         assert_eq!(current.macos_ime_remap, legacy.macos_ime_remap);
         let written = toml_edit::ser::to_string_pretty(&current).unwrap();
         assert_eq!(toml::from_str::<ConfigToml>(&written).unwrap(), current);
+    }
+    #[test]
+    fn beta_pairing_requires_a_pinned_and_authorized_outgoing_device() {
+        let fingerprint = "11:".repeat(31) + "11";
+        let mut config: ConfigToml = toml::from_str(
+            "clipboard_enabled = true\n[[clients]]\nposition = 'right'\nactivate_on_startup = true",
+        )
+        .unwrap();
+        assert!(config.validate(true).is_err());
+        config.clients.as_mut().unwrap()[0].peer_fingerprint = Some(fingerprint.clone());
+        assert!(config.validate(true).is_err());
+        config.authorized_fingerprints = Some(HashMap::from([(fingerprint, "paired".into())]));
+        assert!(config.validate(true).is_ok());
     }
 }

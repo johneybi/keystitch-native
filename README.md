@@ -447,6 +447,22 @@ On Windows, the corresponding browser shortcuts typically use `KeyLeftAlt` and `
 Lists contain one to eight distinct Linux key names in press order. Chords release in reverse order. A configuration reload affects new presses; a held button retains its original action until release. If the configured keyboard shortcut is unsupported by the receiving backend or application, use a native button mapping or another supported combination. The receiver releases held mapped buttons and keys when a handoff ends or disconnects.
 
 
+### Keyboard mapping and paired clipboard
+
+The receiving computer can map physical logical key codes using the same Linux names as mouse actions. Presses retain their selected action until release, including after a settings reload:
+
+```toml
+[keyboard_mapping]
+KeyLeftCtrl = { action = "key", key = "KeyLeftMeta" }
+KeyRightCtrl = { action = "disabled" }
+```
+
+The normal Right Alt/Hangul profile continues to use native macOS input-source switching. The example above is optional and changes the left Control key into Command when receiving on Mac.
+
+The KeyStitch agent requires the SHA-256 fingerprint of each active outgoing peer. Exchange fingerprints using `lan-mouse --config <config> --cert-path <certificate> fingerprint`, then place the peer's fingerprint in both `authorized_fingerprints` and the outgoing client's `peer_fingerprint`. Revoking a fingerprint closes established input and clipboard sessions, and disables the corresponding outgoing client. A receiving-only Mac needs the Windows fingerprint in `authorized_fingerprints`; the outgoing Windows computer pins the Mac certificate in its client entry and authorized list.
+
+Set `clipboard_enabled = true` at the top level on both computers to enable text and RGBA image sharing (up to 16 MiB of UTF-8 text or 64 MiB of image data). Clipboard uses a separate mutually authenticated TLS 1.3 TCP connection on the input port number, with the same paired certificate identities. The native clipboard is observed only during an authenticated clipboard session, no startup contents are sent, and a local clipboard change during an incoming transfer prevents that transfer from overwriting the newer content. Remote changes are not echoed back. Clipboard conversion and transfer run on an independent runtime; ordinary input stays on UDP. Text is preferred when both text and image are available. Unsupported formats, such as copied file lists, stay local.
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.
@@ -461,7 +477,7 @@ Lists contain one to eight distinct Linux key names in press order. Chords relea
 - [ ] X11 Input Capture
 - [ ] Latency measurement and visualization
 - [ ] Bandwidth usage measurement and visualization
-- [ ] Clipboard support
+- [x] Text and image clipboard sharing (KeyStitch Mac/Windows beta)
 
 
 ## Detailed OS Support
