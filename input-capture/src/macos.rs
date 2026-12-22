@@ -1,4 +1,5 @@
 use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use crate::edge_guard::EdgeGuard;
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -58,6 +59,7 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: XMods,
+    edge_guard: EdgeGuard,
 }
 
 #[derive(Debug)]
@@ -65,7 +67,6 @@ enum ProducerEvent {
     Release,
     Create(Position),
     Destroy(Position),
-    Grab(Position),
     EventTapDisabled,
     DisplayReconfigured,
 }
@@ -78,6 +79,7 @@ impl InputCaptureState {
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
+            edge_guard: Default::default(),
         };
         res.update_bounds()?;
         Ok(res)
@@ -88,12 +90,18 @@ impl InputCaptureState {
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
 
+        self.edge_guard.update(location.x, location.y);
         for &position in self.active_clients.iter() {
-            if (position == Position::Left && (location.x + relative_x) <= self.bounds.xmin)
-                || (position == Position::Right && (location.x + relative_x) >= self.bounds.xmax)
-                || (position == Position::Top && (location.y + relative_y) <= self.bounds.ymin)
-                || (position == Position::Bottom && (location.y + relative_y) >= self.bounds.ymax)
-            {
+            if !self.edge_guard.allows(position) {
+                continue;
+            }
+            let crossed = match position {
+                Position::Left => relative_x < 0. && location.x <= self.bounds.xmin + 1.,
+                Position::Right => relative_x > 0. && location.x >= self.bounds.xmax - 1.,
+                Position::Top => relative_y < 0. && location.y <= self.bounds.ymin + 1.,
+                Position::Bottom => relative_y > 0. && location.y >= self.bounds.ymax - 1.,
+            };
+            if crossed {
                 log::debug!("Crossed barrier into position: {position:?}");
                 return Some(position);
             }
@@ -105,13 +113,22 @@ impl InputCaptureState {
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
         let active_ids =
             CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
-        active_ids.iter().for_each(|d| {
-            let bounds = CGDisplay::new(*d).bounds();
-            self.bounds.xmin = self.bounds.xmin.min(bounds.origin.x);
-            self.bounds.xmax = self.bounds.xmax.max(bounds.origin.x + bounds.size.width);
-            self.bounds.ymin = self.bounds.ymin.min(bounds.origin.y);
-            self.bounds.ymax = self.bounds.ymax.max(bounds.origin.y + bounds.size.height);
-        });
+        if let Some((first, rest)) = active_ids.split_first() {
+            let rect = CGDisplay::new(*first).bounds();
+            self.bounds = Bounds {
+                xmin: rect.origin.x,
+                xmax: rect.origin.x + rect.size.width,
+                ymin: rect.origin.y,
+                ymax: rect.origin.y + rect.size.height,
+            };
+            for d in rest {
+                let rect = CGDisplay::new(*d).bounds();
+                self.bounds.xmin = self.bounds.xmin.min(rect.origin.x);
+                self.bounds.xmax = self.bounds.xmax.max(rect.origin.x + rect.size.width);
+                self.bounds.ymin = self.bounds.ymin.min(rect.origin.y);
+                self.bounds.ymax = self.bounds.ymax.max(rect.origin.y + rect.size.height);
+            }
+        }
 
         log::debug!("Updated displays bounds: {0:?}", self.bounds);
         Ok(())
@@ -129,7 +146,10 @@ impl InputCaptureState {
             Position::Bottom => location.y = self.bounds.ymax - edge_offset,
         };
         self.enter_position = Some(location);
-        self.reset_cursor()
+        self.reset_cursor()?;
+        self.hide_cursor()?;
+        self.current_pos = Some(position);
+        Ok(())
     }
 
     /// resets the cursor to the position, where the capture started
@@ -147,32 +167,30 @@ impl InputCaptureState {
         CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
     }
 
+    fn release_current(&mut self) -> Result<(), CaptureError> {
+        if let Some(edge) = self.current_pos.take() {
+            if let Some(point) = self.enter_position.take() {
+                self.edge_guard.block(edge, point.x, point.y);
+            }
+            self.show_cursor()?;
+        }
+        Ok(())
+    }
+
     async fn handle_producer_event(
         &mut self,
         producer_event: ProducerEvent,
     ) -> Result<(), CaptureError> {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
-            ProducerEvent::Release => {
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
-            }
-            ProducerEvent::Grab(pos) => {
-                if self.current_pos.is_none() {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
-                }
-            }
+            ProducerEvent::Release => self.release_current()?,
             ProducerEvent::Create(p) => {
                 self.active_clients.insert(p);
             }
             ProducerEvent::Destroy(p) => {
                 if let Some(current) = self.current_pos {
                     if current == p {
-                        self.show_cursor()?;
-                        self.current_pos = None;
+                        self.release_current()?;
                     };
                 }
                 self.active_clients.remove(&p);
@@ -182,10 +200,7 @@ impl InputCaptureState {
                 // revoked, tap-timeout, etc). Release state so we
                 // don't leave the cursor hidden even if the outer
                 // task only logs this error rather than propagating.
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
+                self.release_current()?;
                 return Err(CaptureError::EventTapDisabled);
             }
             ProducerEvent::DisplayReconfigured => {
@@ -491,10 +506,8 @@ fn create_event_tap<'a>(
             // notify the producer loop so the service can tear
             // down cleanly.
             log::error!("CGEventTap disabled by user input, releasing capture state");
-            if state.current_pos.is_some() {
-                let _ = CGDisplay::show_cursor(&CGDisplay::main());
-                state.current_pos = None;
-            }
+            let _ = state.release_current();
+            drop(state);
             notify_tx
                 .blocking_send(ProducerEvent::EventTapDisabled)
                 .unwrap_or_else(|e| {
@@ -529,17 +542,18 @@ fn create_event_tap<'a>(
         } else if matches!(event_type, CGEventType::MouseMoved) {
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
-                capture_position = Some(new_pos);
-                state
-                    .start_capture(cg_ev, new_pos)
-                    .unwrap_or_else(|e| log::warn!("{e}"));
-                res_events.push(CaptureEvent::Begin);
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
+                match state.start_capture(cg_ev, new_pos) {
+                    Ok(()) => {
+                        capture_position = Some(new_pos);
+                        res_events.push(CaptureEvent::Begin);
+                    }
+                    Err(e) => log::warn!("failed to start capture: {e}"),
+                }
             }
         }
 
+        // Do not hold the capture state lock while waiting for channel space.
+        drop(state);
         if let Some(pos) = capture_position {
             res_events.iter().for_each(|e| {
                 // error must be ignored, since the event channel
@@ -662,7 +676,7 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
 
 pub struct MacOSInputCapture {
     event_rx: Receiver<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    state: Arc<Mutex<InputCaptureState>>,
     run_loop: CFRunLoop,
 }
 
@@ -696,6 +710,7 @@ impl MacOSInputCapture {
         // wait for event tap creation result
         let run_loop = ready_rx.recv().expect("channel closed")?;
 
+        let producer_state = state.clone();
         let _tap_task: tokio::task::JoinHandle<()> = tokio::task::spawn_local(async move {
             loop {
                 tokio::select! {
@@ -703,7 +718,7 @@ impl MacOSInputCapture {
                         let Some(producer_event) = producer_event else {
                             break;
                         };
-                        let mut state = state.lock().await;
+                        let mut state = producer_state.lock().await;
                         state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
                             log::error!("Failed to handle producer event: {e}");
                         })
@@ -711,13 +726,13 @@ impl MacOSInputCapture {
                     _ = &mut tap_exit_rx => break,
                 }
             }
-            // show cursor
-            let _ = CGDisplay::show_cursor(&CGDisplay::main());
+            // Balance a grab even if the tap thread exits unexpectedly.
+            let _ = producer_state.lock().await.release_current();
         });
 
         Ok(Self {
             event_rx,
-            notify_tx,
+            state,
             run_loop,
         })
     }
@@ -764,32 +779,27 @@ impl Drop for MacOSInputCapture {
 #[async_trait]
 impl Capture for MacOSInputCapture {
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("creating capture, {pos}");
-            let _ = notify_tx.send(ProducerEvent::Create(pos)).await;
-            log::debug!("done !");
-        });
-        Ok(())
+        self.state
+            .lock()
+            .await
+            .handle_producer_event(ProducerEvent::Create(pos))
+            .await
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("destroying capture {pos}");
-            let _ = notify_tx.send(ProducerEvent::Destroy(pos)).await;
-            log::debug!("done !");
-        });
-        Ok(())
+        self.state
+            .lock()
+            .await
+            .handle_producer_event(ProducerEvent::Destroy(pos))
+            .await
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
-        });
-        Ok(())
+        self.state
+            .lock()
+            .await
+            .handle_producer_event(ProducerEvent::Release)
+            .await
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {

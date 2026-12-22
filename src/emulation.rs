@@ -1,5 +1,8 @@
-use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::{
+    config::local_commit,
+    handoff::{EnterAction, IncomingHandoff},
+};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
 use input_event::Event;
@@ -142,7 +145,8 @@ struct ListenTask {
 
 impl ListenTask {
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut handoffs: HashMap<SocketAddr, IncomingHandoff> = HashMap::new();
         let mut last_response = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
@@ -152,20 +156,55 @@ impl ListenTask {
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         last_response.insert(addr, Instant::now());
                         match event {
-                            ProtoEvent::Enter(pos) => {
+                            ProtoEvent::Enter(pos) | ProtoEvent::EnterSession(pos, _) => {
+                                let serial = match event { ProtoEvent::EnterSession(_, serial) => serial, _ => 0 };
+                                if !self.emulation_proxy.emulation_active.get() { continue; }
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
-                                    log::info!("releasing capture: {addr} entered this device");
-                                    self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                    use std::collections::hash_map::Entry;
+                                    let action = match handoffs.entry(addr) {
+                                        Entry::Vacant(e) => { e.insert(IncomingHandoff::new(serial)); EnterAction::Start }
+                                        Entry::Occupied(mut e) => e.get_mut().enter(serial),
+                                    };
+                                    match action {
+                                        EnterAction::Start => {
+                                            self.emulation_proxy.remove(addr);
+                                            log::info!("releasing capture: {addr} entered this device (session {serial})");
+                                            self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
+                                            self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                            self.listener.reply(addr, ProtoEvent::Ack(serial)).await;
+                                        }
+                                        EnterAction::Ack => self.listener.reply(addr, ProtoEvent::Ack(serial)).await,
+                                        EnterAction::Return => {
+                                            if let Some(serial) = handoffs.get_mut(&addr).and_then(|h| h.return_notice(Instant::now())) {
+                                                self.listener.reply(addr, ProtoEvent::Leave(serial)).await;
+                                            }
+                                        }
+                                        EnterAction::Ignore => {}
+                                    }
                                 }
                             }
-                            ProtoEvent::Leave(_) => {
-                                self.emulation_proxy.remove(addr);
-                                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                            ProtoEvent::Leave(serial) => {
+                                if handoffs.entry(addr).or_insert_with(|| IncomingHandoff::new(serial)).close(serial) {
+                                    self.emulation_proxy.remove(addr);
+                                }
+                                self.listener.reply(addr, ProtoEvent::Ack(serial)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
+                            ProtoEvent::Input(input) | ProtoEvent::InputSession(input, _) => {
+                                let serial = match event { ProtoEvent::InputSession(_, serial) => serial, _ => 0 };
+                                if let Some(handoff) = handoffs.get_mut(&addr) {
+                                    if handoff.accepts_input(serial) {
+                                        self.emulation_proxy.consume(input, addr);
+                                    } else if let Some(serial) = handoff.return_notice(Instant::now()) {
+                                        self.listener.reply(addr, ProtoEvent::Leave(serial)).await;
+                                    }
+                                }
+                            }
+                            ProtoEvent::Ping => {
+                                self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await;
+                                if let Some(serial) = handoffs.get_mut(&addr).and_then(|h| h.return_notice(Instant::now())) {
+                                    self.listener.reply(addr, ProtoEvent::Leave(serial)).await;
+                                }
+                            }
                             // Peer's version handshake. Echo our own
                             // commit back so the peer's connect-side
                             // receive_loop populates its `peer_commit`,
@@ -185,6 +224,8 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        handoffs.remove(&addr);
+                        self.emulation_proxy.remove(addr);
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -202,7 +243,16 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        if let Some(handoff) = handoffs.get_mut(&addr) {
+                            if handoff.begin_return() {
+                                self.emulation_proxy.remove(addr);
+                            }
+                            if let Some(serial) = handoff.return_notice(Instant::now()) {
+                                self.listener.reply(addr, ProtoEvent::Leave(serial)).await;
+                            }
+                        }
+                    },
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -212,9 +262,10 @@ impl ListenTask {
                 },
                 _ = interval.tick() => {
                     last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > Duration::from_secs(1) {
+                        if instant.elapsed() > Duration::from_secs(2) {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
+                            handoffs.remove(&addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false
                         } else {

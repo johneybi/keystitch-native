@@ -160,14 +160,14 @@ async fn send(
         connection.send(&buf[..len]).await.map(|_| ())
     };
     let mut buf = [0; MAX_EVENT_SIZE];
-    send(ProtoEvent::Enter(Position::Left)).await?;
+    send(ProtoEvent::EnterSession(Position::Left, 1)).await?;
     conn.recv(&mut buf).await?;
-    if !matches!(ProtoEvent::try_from(buf)?, ProtoEvent::Ack(0)) {
+    if !matches!(ProtoEvent::try_from(buf)?, ProtoEvent::Ack(1)) {
         return Err(io::Error::other("missing enter ACK").into());
     }
     let events = mapped_fixture(rounds);
     for event in &events {
-        send(ProtoEvent::Input(*event)).await?;
+        send(ProtoEvent::InputSession(*event, 1)).await?;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     send(ProtoEvent::Leave(1)).await?;
@@ -208,11 +208,11 @@ async fn receive(
         while let Some(message) = listener.next().await {
             if let ListenEvent::Msg { event, addr } = message {
                 match event {
-                    ProtoEvent::Enter(_) if active.is_none() => {
+                    ProtoEvent::EnterSession(_, 1) if active.is_none() => {
                         active = Some(addr);
-                        listener.reply(addr, ProtoEvent::Ack(0)).await;
+                        listener.reply(addr, ProtoEvent::Ack(1)).await;
                     }
-                    ProtoEvent::Input(e) if active == Some(addr) => {
+                    ProtoEvent::InputSession(e, 1) if active == Some(addr) => {
                         if expected.get(events.len()) != Some(&e) {
                             return Err(io::Error::other("wire event mismatch").into());
                         }

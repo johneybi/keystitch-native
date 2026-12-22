@@ -7,6 +7,7 @@ mod crypto;
 mod dns;
 mod emulation;
 pub mod emulation_test;
+mod handoff;
 mod ime_remap;
 pub mod ime_wire_probe;
 mod listen;

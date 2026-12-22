@@ -1,3 +1,4 @@
+use crate::edge_guard::EdgeGuard;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ptr::addr_of_mut;
@@ -120,6 +121,7 @@ thread_local! {
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static EDGE_GUARD: RefCell<EdgeGuard> = RefCell::new(EdgeGuard::default());
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
@@ -229,7 +231,7 @@ fn start_routine(
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
-                    ACTIVE_CLIENT.take();
+                    release_active_client();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -274,6 +276,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    EDGE_GUARD.with_borrow_mut(|guard| guard.update(curr_pos.0 as f64, curr_pos.1 as f64));
     /* check if a client was activated */
     let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
         update_display_regions(displays, generation);
@@ -285,7 +288,9 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     };
 
     /* check if a client is registered for the barrier */
-    if !CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
+    if !CLIENTS.with_borrow(|clients| clients.contains(&pos))
+        || !EDGE_GUARD.with_borrow(|guard| guard.allows(pos))
+    {
         return ret;
     }
 
@@ -418,6 +423,14 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>) {
     }
 }
 
+fn release_active_client() {
+    if let Some(edge) = ACTIVE_CLIENT.take() {
+        let (x, y) = ENTRY_POINT.get();
+        PREV_POS.set(Some((x, y)));
+        EDGE_GUARD.with_borrow_mut(|guard| guard.block(edge, x as f64, y as f64));
+    }
+}
+
 fn update_clients(request: ClientUpdate) {
     match request {
         ClientUpdate::Create(pos) => {
@@ -426,7 +439,7 @@ fn update_clients(request: ClientUpdate) {
         ClientUpdate::Destroy(pos) => {
             if let Some(active_pos) = ACTIVE_CLIENT.get() {
                 if pos == active_pos {
-                    let _ = ACTIVE_CLIENT.take();
+                    release_active_client();
                 }
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));

@@ -76,3 +76,9 @@ On December 22, 2026 both hosts ran the full production debug daemon from `6b4eb
 - Windows sent five back button pairs and one forward pair; Mac received the same counts. Chrome reported trusted DOM events for both side buttons and correlated backward navigation. Safari had correlated backward page transitions but no forward report in its test window. The user reported successful back and forward navigation in both browsers. Forward navigation remains without independent event correlation in both browsers.
 
 See [physical-session result](benchmark/stage3-physical-results.json) for the actual text, button counts, navigation events and restoration checks. This short session supports continuing the Virtual HID implementation and leaves long-running boundary stability and independently correlated forward navigation for follow-up.
+
+### Handoff stability
+
+Production handoffs use a nonzero session serial in Enter, Ack, Leave and authenticated input datagrams. Repeated Enter messages acknowledge the same visit without releasing local capture again. Input is buffered in order until the peer acknowledges, and adjacent movement can be combined while waiting. A handoff times out after 700 ms without acknowledgement. Return discards further input for the completed visit and retries its Leave notice; old packets cannot close or reopen a newer visit. The serial is appended to the existing payload, and an older peer that replies with Ack(0) uses the legacy path, which retains its earlier ordering limitations.
+
+On Windows and Mac, a released edge is rearmed after 8 pixels of inward movement. Mac capture also requires outward motion at the actual display edge and records its grab synchronously. These changes address the repeated boundary activity seen in the physical session above. They require a new two-machine hardware session to measure the resulting stability.

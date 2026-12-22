@@ -116,6 +116,10 @@ impl LanMouseConnection {
         }
     }
 
+    pub(crate) fn is_alive(&self, handle: ClientHandle) -> bool {
+        self.client_manager.active_addr(handle).is_some() && self.client_manager.alive(handle)
+    }
+
     pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
         self.recv_rx.recv().await.expect("channel closed")
     }
@@ -269,8 +273,8 @@ async fn receive_loop(
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        match buf.try_into() {
+    while let Ok(len) = conn.recv(&mut buf).await {
+        match ProtoEvent::decode_datagram(&buf[..len]) {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
                 match event {

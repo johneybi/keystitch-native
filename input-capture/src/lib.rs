@@ -14,6 +14,8 @@ use input_event::{Event, KeyboardEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
+#[cfg(any(windows, target_os = "macos", test))]
+mod edge_guard;
 pub mod error;
 
 #[cfg(libei)]
@@ -165,6 +167,7 @@ impl InputCapture {
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
+        self.pending.retain(|&(handle, _)| handle != id);
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {
@@ -241,19 +244,17 @@ impl Stream for InputCapture {
             return Poll::Ready(Some(Ok(e)));
         }
 
-        // ready
-        let event = ready!(self.capture.poll_next_unpin(cx));
-
-        // stream closed
-        let event = match event {
-            Some(e) => e,
-            None => return Poll::Ready(None),
-        };
-
-        // error occurred
-        let (pos, event) = match event {
-            Ok(e) => e,
-            Err(e) => return Poll::Ready(Some(Err(e))),
+        // Stale events can race barrier destruction. Keep polling the
+        // underlying stream instead of returning Pending without a waker.
+        let (pos, event) = loop {
+            match ready!(self.capture.poll_next_unpin(cx)) {
+                None => return Poll::Ready(None),
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                Some(Ok((pos, event))) if self.position_map.contains_key(&pos) => {
+                    break (pos, event);
+                }
+                Some(Ok(_)) => continue,
+            }
         };
 
         // handle key presses
@@ -268,7 +269,7 @@ impl Stream for InputCapture {
             .unwrap_or(0);
 
         match len {
-            0 => Poll::Pending,
+            0 => unreachable!("position must have a registered handle"),
             1 => Poll::Ready(Some(Ok((
                 self.position_map.get(&pos).expect("no id")[0],
                 event,

@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -16,7 +17,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::{connect::LanMouseConnection, ime_remap::ImeRemap};
+use crate::{connect::LanMouseConnection, handoff::OutgoingHandoff, ime_remap::ImeRemap};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -94,7 +95,8 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
-            state: Default::default(),
+            handoff: Default::default(),
+            closing: HashMap::new(),
             ime_remap: ime_remap.then(ImeRemap::default),
             window_identifier,
             notify_startup,
@@ -185,7 +187,8 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
-    state: State,
+    handoff: OutgoingHandoff,
+    closing: HashMap<CaptureHandle, (u32, Instant)>,
     ime_remap: Option<ImeRemap>,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     notify_startup: Option<CancellationToken>,
@@ -297,8 +300,11 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        let mut maintenance = tokio::time::interval(Duration::from_millis(100));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let deadline = self.ime_remap.as_ref().and_then(ImeRemap::deadline);
+            let retry = self.handoff.deadline();
             tokio::select! {
                 _ = async {
                     match deadline {
@@ -311,27 +317,59 @@ impl CaptureTask {
                         self.send_input_events(capture, handle, events).await?;
                     }
                 },
+                _ = async {
+                    match retry {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some(handle) = self.active_client {
+                        if !self.handoff.retry(Instant::now()) {
+                            log::warn!("handoff acknowledgement timed out");
+                            self.release_capture(capture).await?;
+                        } else {
+                            self.send_enter(capture, handle).await?;
+                        }
+                    }
+                },
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
                 },
-                (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
-                        if handle != active {
-                            // we only care about events coming from the client we are currently connected to
-                            // only `Ack` and `Leave` are relevant
-                            continue
+                _ = maintenance.tick() => {
+                    if let Some(handle) = self.active_client {
+                        if !self.conn.is_alive(handle) {
+                            log::warn!("releasing capture: peer connection unavailable");
+                            self.release_capture(capture).await?;
                         }
                     }
-
-                    match event {
-                        // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) if self.active_client == Some(handle) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
+                    let now = Instant::now();
+                    self.closing.retain(|_, (_, until)| now < *until);
+                    for (&handle, &(serial, _)) in &self.closing {
+                        if self.conn.is_alive(handle) {
+                            let _ = self.conn.send(ProtoEvent::Leave(serial), handle).await;
                         }
-                        // client disconnected
-                        ProtoEvent::Leave(_) => {
+                    }
+                },
+                (handle, event) = self.conn.recv() => {
+                    if let ProtoEvent::Ack(serial) = event {
+                        if self.closing.get(&handle).is_some_and(|(old, _)| *old == serial) {
+                            self.closing.remove(&handle);
+                            continue;
+                        }
+                    }
+                    if self.active_client != Some(handle) { continue; }
+                    match event {
+                        ProtoEvent::Ack(serial) => {
+                            if let Some(events) = self.handoff.acknowledge(serial) {
+                                log::info!("client {handle} acknowledged handoff {serial}");
+                                for event in events {
+                                    if self.active_client != Some(handle) { break; }
+                                    self.forward_input(capture, handle, event).await?;
+                                }
+                            }
+                        }
+                        ProtoEvent::Leave(serial) if self.handoff.matches_leave(serial) => {
                             log::info!("releasing capture: left remote client device region");
                             self.release_capture(capture).await?;
                         },
@@ -356,6 +394,7 @@ impl CaptureTask {
                         if self.active_client == Some(h) {
                             self.release_capture(capture).await?;
                         }
+                        self.closing.remove(&h);
                         self.remove_capture(h);
                         capture.destroy(h).await?;
                     }
@@ -406,49 +445,73 @@ impl CaptureTask {
             return Ok(());
         }
 
-        // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            if self.ime_remap.is_some() && self.active_client.is_some() {
-                // A new capture must never inherit an outstanding tap or held modifier.
-                return self.release_capture(capture).await;
-            }
-            self.state = State::WaitingForAck;
-            self.active_client.replace(handle);
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .expect("channel closed");
-        }
-
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
-
-        let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => {
-                    if let Some(remap) = self.ime_remap.as_mut() {
-                        if self.active_client != Some(handle) {
-                            return Ok(());
-                        }
-                        let events = remap.consume(e, Instant::now());
-                        return self.send_input_events(capture, handle, events).await;
-                    }
-                    ProtoEvent::Input(e)
+        match event {
+            CaptureEvent::Begin => {
+                if self.active_client == Some(handle) {
+                    return Ok(());
                 }
-            },
-        };
+                if self.active_client.is_some() {
+                    return self.release_capture(capture).await;
+                }
+                self.closing.remove(&handle);
+                self.handoff.begin(Instant::now());
+                self.active_client = Some(handle);
+                self.event_tx
+                    .send(ICaptureEvent::ClientEntered(handle))
+                    .expect("channel closed");
+                self.send_enter(capture, handle).await
+            }
+            CaptureEvent::Input(event) if self.active_client == Some(handle) => {
+                if self.handoff.wire_serial().is_some() {
+                    self.forward_input(capture, handle, event).await
+                } else if !self.handoff.buffer(event) {
+                    log::warn!("handoff input buffer full");
+                    self.release_capture(capture).await
+                } else {
+                    Ok(())
+                }
+            }
+            CaptureEvent::Input(_) => Ok(()),
+        }
+    }
 
-        if let Err(e) = self.conn.send(event, handle).await {
+    async fn send_enter(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+    ) -> Result<(), CaptureError> {
+        let pos = to_proto_pos(self.get_pos(handle).opposite());
+        if let Err(e) = self
+            .conn
+            .send(ProtoEvent::EnterSession(pos, self.handoff.serial()), handle)
+            .await
+        {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
-            // Funnel through release_capture so the leave_hook
-            // fires and active_client is cleared (without this the
-            // active_client field would stay stale until the next
-            // Begin from a different handle).
             self.release_capture(capture).await?;
         }
         Ok(())
+    }
+
+    async fn forward_input(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        event: Event,
+    ) -> Result<(), CaptureError> {
+        let events = match self.ime_remap.as_mut() {
+            Some(remap) => remap.consume(event, Instant::now()),
+            None => vec![event],
+        };
+        self.send_input_events(capture, handle, events).await
+    }
+
+    fn wire_input(event: Event, serial: u32) -> ProtoEvent {
+        if serial == 0 {
+            ProtoEvent::Input(event)
+        } else {
+            ProtoEvent::InputSession(event, serial)
+        }
     }
 
     async fn send_input_events(
@@ -457,8 +520,15 @@ impl CaptureTask {
         handle: CaptureHandle,
         events: Vec<Event>,
     ) -> Result<(), CaptureError> {
+        let Some(serial) = self.handoff.wire_serial() else {
+            return Ok(());
+        };
         for event in events {
-            if let Err(e) = self.conn.send(ProtoEvent::Input(event), handle).await {
+            if let Err(e) = self
+                .conn
+                .send(Self::wire_input(event, serial), handle)
+                .await
+            {
                 log::warn!("releasing capture: {e}");
                 return self.release_capture(capture).await;
             }
@@ -467,9 +537,13 @@ impl CaptureTask {
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
-        self.state = State::WaitingForAck;
+        let wire_serial = self.handoff.wire_serial();
+        let leave_serial = wire_serial.unwrap_or(self.handoff.serial());
+        self.handoff.clear();
         let mapped_releases = self.ime_remap.as_mut().map(ImeRemap::release_all);
         let physical_keys = capture.take_pressed_keys();
+        // Restore local pointer control before network cleanup.
+        let release_result = capture.release().await;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -501,44 +575,55 @@ impl CaptureTask {
                     })
                     .collect()
             });
-            for event in releases {
-                if let Err(e) = self.conn.send(ProtoEvent::Input(event), handle).await {
-                    log::warn!("failed to send key-up to client {handle}: {e}");
+            if let Some(serial) = wire_serial {
+                for event in releases {
+                    if let Err(e) = self
+                        .conn
+                        .send(Self::wire_input(event, serial), handle)
+                        .await
+                    {
+                        log::warn!("failed to send key-up to client {handle}: {e}");
+                    }
+                }
+                // Reset the modifier mask too. The peer's input-emulation
+                // layer keeps a separate XKB-style modifier state that's
+                // updated by KeyboardEvent::Modifiers, distinct from the
+                // pressed_keys set drained above. Without this, an
+                // already-locked CapsLock would survive the release.
+                let mods_zero = Self::wire_input(
+                    Event::Keyboard(KeyboardEvent::Modifiers {
+                        depressed: 0,
+                        latched: 0,
+                        locked: 0,
+                        group: 0,
+                    }),
+                    serial,
+                );
+                if let Err(e) = self.conn.send(mods_zero, handle).await {
+                    log::warn!("failed to reset modifiers on client {handle}: {e}");
                 }
             }
-            // Reset the modifier mask too. The peer's input-emulation
-            // layer keeps a separate XKB-style modifier state that's
-            // updated by KeyboardEvent::Modifiers, distinct from the
-            // pressed_keys set drained above. Without this, an
-            // already-locked CapsLock would survive the release.
-            let mods_zero = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
-                depressed: 0,
-                latched: 0,
-                locked: 0,
-                group: 0,
-            }));
-            if let Err(e) = self.conn.send(mods_zero, handle).await {
-                log::warn!("failed to reset modifiers on client {handle}: {e}");
-            }
-
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
+            if self.conn.is_alive(handle) {
+                self.closing.insert(
+                    handle,
+                    (leave_serial, Instant::now() + Duration::from_secs(2)),
+                );
+            }
+            if let Err(e) = self
+                .conn
+                .send(ProtoEvent::Leave(leave_serial), handle)
+                .await
+            {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        capture.release().await
+        release_result
     }
 }
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    WaitingForAck,
-    Sending,
 }
 
 fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {

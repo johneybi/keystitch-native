@@ -9,12 +9,14 @@ use thiserror::Error;
 
 /// defines the maximum size an encoded event can take up
 /// this is currently the pointer motion event
-/// type: u8, time: u32, dx: f64, dy: f64
-pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
+/// type: u8, time: u32, dx: f64, dy: f64, session: u32
+pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + 2 * size_of::<u32>() + 2 * size_of::<f64>();
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
 pub enum ProtocolError {
+    #[error("truncated input datagram")]
+    Truncated,
     /// event type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidEventId(#[from] TryFromPrimitiveError<EventType>),
@@ -24,7 +26,7 @@ pub enum ProtocolError {
 }
 
 /// Position of a client
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum Position {
     Left,
@@ -51,6 +53,8 @@ pub enum ProtoEvent {
     /// notify a client that the cursor entered its region at the given position
     /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
     Enter(Position),
+    /// Enter with a nonzero handoff serial. Legacy peers ignore the appended serial.
+    EnterSession(Position, u32),
     /// notify a client that the cursor left its region
     /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
     Leave(u32),
@@ -58,6 +62,8 @@ pub enum ProtoEvent {
     Ack(u32),
     /// Input event
     Input(InputEvent),
+    /// Input belonging to an acknowledged handoff.
+    InputSession(InputEvent, u32),
     /// Ping event for tracking unresponsive clients.
     /// A client has to respond with [`ProtoEvent::Pong`].
     Ping,
@@ -78,9 +84,11 @@ impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             ProtoEvent::Enter(s) => write!(f, "Enter({s})"),
+            ProtoEvent::EnterSession(p, serial) => write!(f, "Enter({p}, session {serial})"),
             ProtoEvent::Leave(s) => write!(f, "Leave({s})"),
             ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
             ProtoEvent::Input(e) => write!(f, "{e}"),
+            ProtoEvent::InputSession(e, serial) => write!(f, "{e} [session {serial}]"),
             ProtoEvent::Ping => write!(f, "ping"),
             ProtoEvent::Pong(alive) => {
                 write!(
@@ -117,7 +125,7 @@ pub enum EventType {
 impl ProtoEvent {
     fn event_type(&self) -> EventType {
         match self {
-            ProtoEvent::Input(e) => match e {
+            ProtoEvent::Input(e) | ProtoEvent::InputSession(e, _) => match e {
                 InputEvent::Pointer(p) => match p {
                     PointerEvent::Motion { .. } => EventType::PointerMotion,
                     PointerEvent::Button { .. } => EventType::PointerButton,
@@ -131,7 +139,7 @@ impl ProtoEvent {
             },
             ProtoEvent::Ping => EventType::Ping,
             ProtoEvent::Pong(_) => EventType::Pong,
-            ProtoEvent::Enter(_) => EventType::Enter,
+            ProtoEvent::Enter(_) | ProtoEvent::EnterSession(..) => EventType::Enter,
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
@@ -143,9 +151,14 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
     type Error = ProtocolError;
 
     fn try_from(buf: [u8; MAX_EVENT_SIZE]) -> Result<Self, Self::Error> {
-        let mut buf = &buf[..];
+        Self::decode_datagram(&buf)
+    }
+}
+
+impl ProtoEvent {
+    pub fn decode_datagram(mut buf: &[u8]) -> Result<Self, ProtocolError> {
         let event_type = decode_u8(&mut buf)?;
-        match EventType::try_from(event_type)? {
+        let event: Result<Self, ProtocolError> = match EventType::try_from(event_type)? {
             EventType::PointerMotion => {
                 Ok(Self::Input(InputEvent::Pointer(PointerEvent::Motion {
                     time: decode_u32(&mut buf)?,
@@ -196,6 +209,37 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 }
                 Ok(Self::Hello { commit })
             }
+        };
+        let event = event?;
+        // The optional serial is appended to the legacy payload. A legacy
+        // receiver ignores it, then reports Ack(0); the sender uses legacy
+        // input for that peer. A zero-filled fixed buffer also decodes as legacy.
+        match event {
+            Self::Enter(pos) | Self::EnterSession(pos, _) => {
+                let serial = if buf.is_empty() {
+                    0
+                } else {
+                    decode_u32(&mut buf)?
+                };
+                Ok(if serial == 0 {
+                    Self::Enter(pos)
+                } else {
+                    Self::EnterSession(pos, serial)
+                })
+            }
+            Self::Input(input) | Self::InputSession(input, _) => {
+                let serial = if buf.is_empty() {
+                    0
+                } else {
+                    decode_u32(&mut buf)?
+                };
+                Ok(if serial == 0 {
+                    Self::Input(input)
+                } else {
+                    Self::InputSession(input, serial)
+                })
+            }
+            _ => Ok(event),
         }
     }
 }
@@ -210,7 +254,7 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
             let len = &mut len;
             encode_u8(buf, len, event.event_type() as u8);
             match event {
-                ProtoEvent::Input(event) => match event {
+                ProtoEvent::Input(event) | ProtoEvent::InputSession(event, _) => match event {
                     InputEvent::Pointer(p) => match p {
                         PointerEvent::Motion { time, dx, dy } => {
                             encode_u32(buf, len, time);
@@ -257,7 +301,9 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
+                ProtoEvent::Enter(pos) | ProtoEvent::EnterSession(pos, _) => {
+                    encode_u8(buf, len, pos as u8)
+                }
                 ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Hello { commit } => {
@@ -265,6 +311,10 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                         encode_u8(buf, len, *b);
                     }
                 }
+            }
+            if let ProtoEvent::EnterSession(_, serial) | ProtoEvent::InputSession(_, serial) = event
+            {
+                encode_u32(buf, len, serial);
             }
         }
         (buf, len)
@@ -275,7 +325,7 @@ macro_rules! decode_impl {
     ($t:ty) => {
         paste! {
             fn [<decode_ $t>](data: &mut &[u8]) -> Result<$t, ProtocolError> {
-                let (int_bytes, rest) = data.split_at(size_of::<$t>());
+                let (int_bytes, rest) = data.split_at_checked(size_of::<$t>()).ok_or(ProtocolError::Truncated)?;
                 *data = rest;
                 Ok($t::from_be_bytes(int_bytes.try_into().unwrap()))
             }
@@ -307,3 +357,52 @@ encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_extension_round_trips_and_preserves_legacy_prefixes() {
+        let motion = InputEvent::Pointer(PointerEvent::Motion {
+            time: 12,
+            dx: 9.,
+            dy: -3.,
+        });
+        let button = InputEvent::Pointer(PointerEvent::Button {
+            time: 1,
+            button: input_event::BTN_FORWARD,
+            state: 1,
+        });
+        for input in [motion, button] {
+            let (legacy, legacy_len) = ProtoEvent::Input(input).into();
+            let (tagged, len) = ProtoEvent::InputSession(input, 123).into();
+            assert_eq!(len, legacy_len + 4);
+            assert_eq!(&tagged[..legacy_len], &legacy[..legacy_len]);
+            assert!(
+                matches!(ProtoEvent::decode_datagram(&tagged[..len]), Ok(ProtoEvent::InputSession(value, 123)) if value == input)
+            );
+            assert!(
+                matches!(ProtoEvent::decode_datagram(&legacy[..legacy_len]), Ok(ProtoEvent::Input(value)) if value == input)
+            );
+            assert!(matches!(
+                ProtoEvent::decode_datagram(&tagged[..len - 1]),
+                Err(ProtocolError::Truncated)
+            ));
+        }
+        let (legacy, legacy_len) = ProtoEvent::Enter(Position::Left).into();
+        let (tagged, len) = ProtoEvent::EnterSession(Position::Left, 123).into();
+        assert_eq!(&tagged[..legacy_len], &legacy[..legacy_len]);
+        assert!(matches!(
+            ProtoEvent::decode_datagram(&tagged[..len]),
+            Ok(ProtoEvent::EnterSession(Position::Left, 123))
+        ));
+        assert!(matches!(
+            ProtoEvent::decode_datagram(&legacy[..legacy_len]),
+            Ok(ProtoEvent::Enter(Position::Left))
+        ));
+        assert!(matches!(
+            ProtoEvent::decode_datagram(&[]),
+            Err(ProtocolError::Truncated)
+        ));
+    }
+}
