@@ -214,6 +214,7 @@ pub enum EmulationBackend {
     MacOs,
     #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
     #[serde(rename = "macos-vhid")]
+    #[value(name = "macos-vhid")]
     MacOsVhid,
     #[serde(rename = "dummy")]
     Dummy,
