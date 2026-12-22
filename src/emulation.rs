@@ -555,3 +555,142 @@ impl<T> Drop for DropGuard<T> {
             .expect("channel closed");
     }
 }
+
+#[cfg(test)]
+mod handoff_transport_tests {
+    use super::*;
+    use crate::crypto;
+    use std::sync::RwLock;
+    use tokio::net::UdpSocket;
+    use webrtc_dtls::{
+        config::{Config, ExtendedMasterSecretType},
+        conn::DTLSConn,
+        crypto::Certificate,
+    };
+    use webrtc_util::Conn;
+
+    async fn send(conn: &DTLSConn, event: ProtoEvent) {
+        let (buf, len) = event.into();
+        conn.send(&buf[..len]).await.unwrap();
+    }
+    async fn receive(conn: &DTLSConn) -> ProtoEvent {
+        let mut buf = [0; lan_mouse_proto::MAX_EVENT_SIZE];
+        let len = conn.recv(&mut buf).await.unwrap();
+        ProtoEvent::decode_datagram(&buf[..len]).unwrap()
+    }
+    async fn next_entry(emulation: &mut Emulation) -> SocketAddr {
+        let mut released = false;
+        loop {
+            match emulation.event().await {
+                EmulationEvent::ReleaseNotify => {
+                    assert!(!released);
+                    released = true;
+                }
+                EmulationEvent::Entered { addr, .. } => {
+                    assert!(released);
+                    return addr;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "binds a temporary UDP socket and exercises two authenticated loopback peers"]
+    async fn production_listener_acknowledges_retries_and_isolates_handoffs() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let server = Certificate::generate_self_signed(["test".to_owned()]).unwrap();
+                    let client = Certificate::generate_self_signed(["test".to_owned()]).unwrap();
+                    let peer_fingerprint = crypto::certificate_fingerprint(&server);
+                    let auth = HashMap::from([(
+                        crypto::certificate_fingerprint(&client),
+                        "test".to_owned(),
+                    )]);
+                    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+                        .unwrap()
+                        .local_addr()
+                        .unwrap()
+                        .port();
+                    let listener = LanMouseListener::new(port, server, Arc::new(RwLock::new(auth)))
+                        .await
+                        .unwrap();
+                    let mut emulation = Emulation::new(
+                        Some(input_emulation::Backend::Dummy),
+                        listener,
+                        MouseMappings::new(),
+                        Arc::new(Mutex::new(None)),
+                        None,
+                    );
+                    assert!(matches!(
+                        emulation.event().await,
+                        EmulationEvent::EmulationEnabled
+                    ));
+                    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    udp.connect(("127.0.0.1", port)).await.unwrap();
+                    let conn = DTLSConn::new(
+                        udp,
+                        Config {
+                            certificates: vec![client],
+                            insecure_skip_verify: true,
+                            extended_master_secret: ExtendedMasterSecretType::Require,
+                            verify_peer_certificate: Some(Arc::new(move |certs, _| {
+                                if certs.first().is_some_and(|cert| {
+                                    crypto::generate_fingerprint(cert) == peer_fingerprint
+                                }) {
+                                    Ok(())
+                                } else {
+                                    Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+                                }
+                            })),
+                            ..Default::default()
+                        },
+                        true,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    send(&conn, ProtoEvent::EnterSession(Position::Left, 1)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(1)));
+                    let addr = next_entry(&mut emulation).await;
+                    send(&conn, ProtoEvent::EnterSession(Position::Left, 1)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(1)));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(60), emulation.event())
+                            .await
+                            .is_err()
+                    );
+                    emulation.send_leave_event(addr);
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Leave(1)));
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    send(&conn, ProtoEvent::EnterSession(Position::Left, 1)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Leave(1)));
+                    send(&conn, ProtoEvent::Leave(1)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(1)));
+                    send(&conn, ProtoEvent::EnterSession(Position::Left, 1)).await;
+                    send(&conn, ProtoEvent::Ping).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Pong(true)));
+                    send(&conn, ProtoEvent::EnterSession(Position::Left, 2)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(2)));
+                    assert_eq!(next_entry(&mut emulation).await, addr);
+                    send(&conn, ProtoEvent::Leave(1)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(1)));
+                    send(&conn, ProtoEvent::EnterSession(Position::Left, 2)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(2)));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(60), emulation.event())
+                            .await
+                            .is_err()
+                    );
+                    send(&conn, ProtoEvent::Leave(2)).await;
+                    assert!(matches!(receive(&conn).await, ProtoEvent::Ack(2)));
+                    conn.close().await.unwrap();
+                    emulation.terminate().await;
+                })
+                .await
+                .expect("loopback handoff test timed out");
+            })
+            .await;
+    }
+}

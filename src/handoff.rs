@@ -196,6 +196,10 @@ mod tests {
         assert!(h.close(6));
         assert_eq!(h.enter(6), EnterAction::Ignore);
         assert_eq!(h.enter(5), EnterAction::Ignore);
+        // Leave can precede Enter on the network; the late Enter must not resurrect it.
+        assert!(!h.close(7));
+        assert_eq!(h.enter(7), EnterAction::Ignore);
+        assert_eq!(h.enter(8), EnterAction::Start);
     }
     #[test]
     fn outgoing_buffers_order_and_rejects_old_ack_and_leave() {
