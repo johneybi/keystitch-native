@@ -2009,6 +2009,7 @@ version = "0.11.0"
 dependencies = [
  "arboard",
  "clap",
+ "core-foundation",
  "env_logger",
  "futures",
  "input-capture",

@@ -25,6 +25,11 @@ lto = "fat"
 strip = true
 panic = "abort"
 
+[profile.beta]
+inherits = "release"
+lto = "thin"
+codegen-units = 8
+
 [build-dependencies]
 shadow-rs = "1.2.0"
 
@@ -78,6 +83,7 @@ arboard = { version = "3.6", default-features = false, features = ["image-data"]
 windows = { version = "0.61", features = ["Win32_System_DataExchange"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 

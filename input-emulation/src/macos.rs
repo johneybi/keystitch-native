@@ -190,21 +190,21 @@ fn request_macos_emulation_permissions() -> Result<(), MacOSEmulationCreationErr
 fn request_accessibility_permission() -> bool {
     // Silent check. The GUI owns the one-time user-visible prompt at
     // startup (see lan_mouse_gtk::macos_privacy).
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 fn request_input_control_permission() -> bool {
-    unsafe { CGPreflightPostEventAccess() }
+    unsafe { CGPreflightPostEventAccess() != 0 }
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGPreflightPostEventAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> u8;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrusted() -> u8;
 }
 
 /// Mac virtual key codes for the four arrow keys.

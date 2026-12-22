@@ -773,12 +773,12 @@ fn request_accessibility_permission() -> bool {
     // startup (see lan_mouse_gtk::macos_privacy) so retries triggered by
     // clicking the "Reenable" button don't pop a fresh Accessibility
     // alert every time.
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 fn request_input_monitoring_permission() -> bool {
     // Silent check, same reasoning as above.
-    unsafe { CGPreflightListenEventAccess() }
+    unsafe { CGPreflightListenEventAccess() != 0 }
 }
 
 impl Drop for MacOSInputCapture {
@@ -847,7 +847,7 @@ extern "C" {
         event_source: CGEventSource,
         seconds: CFTimeInterval,
     );
-    fn CGPreflightListenEventAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> u8;
     /// Re-enable an event tap that was disabled by a
     /// `kCGEventTapDisabledByTimeout` event. The Apple-documented
     /// recovery path: see Quartz Event Services Reference. The `tap`
@@ -870,7 +870,7 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrusted() -> u8;
 }
 
 unsafe fn configure_cf_settings() -> Result<(), MacosCaptureCreationError> {
