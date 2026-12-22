@@ -1,0 +1,37 @@
+# KeyStitch macOS Virtual HID prototype
+
+This independent Lan Mouse fork adds an opt-in `macos-vhid` emulation backend. The existing `macos` backend remains the default. All emulated keyboard reports use the Karabiner Virtual HID driver; pointer events use Lan Mouse's existing CoreGraphics implementation. The input source preference stays with macOS. The backend does not call TIS APIs, generate Unicode text, or impose a fixed delay after an input source change.
+
+## Development build
+
+- macOS, Apple clang with C++23 support, Rust, and the official Karabiner-DriverKit-VirtualHIDDevice v8.9.0 SDK/source (protocol 7).
+- The official driver and daemon must already be installed and the driver approved. These commands do not install the driver or a LaunchDaemon.
+
+From the repository root:
+
+```sh
+cargo build --no-default-features --features macos-vhid --locked
+macos-vhid/build.sh /absolute/path/to/Karabiner-DriverKit-VirtualHIDDevice
+cargo test -p input-emulation --no-default-features --features macos-vhid --locked
+```
+
+The helper script pins the SDK to the official v8.9.0 commit and runs its local decoder self-test. For a controlled runtime test, start the official driver daemon if needed, start the foreground helper with `sudo target/keystitch-vhid/helper "$(id -u)"`, then launch the ordinary-user Lan Mouse binary with `--emulation-backend macos-vhid` and a test-only config and port. The helper accepts one connection from the explicitly authorized UID, checks the driver's readiness and quits on disconnect. The app must have macOS accessibility and input control permission for its pointer path. Do not run the application as root. The experimental mode requires an explicit feature and backend selection and fails when the helper is missing or unavailable.
+
+The user-side backend maps evdev keys via the upstream keycode crate's USB keyboard page and tracks pressed modifiers and keys per remote handle. Linux KEY_FN (464) maps to Apple top-case Fn usage 0x03, F19 maps to keyboard usage 0x6e, and Hangul/Hanja remain HID LANG1/LANG2. A sender-side mapping to the user's native shortcut is a separate milestone. Consumer usages outside the keyboard page and special keys without a mapping are currently unsupported and logged. MacOS provides key repeat for a held HID key.
+
+## Local protocol v1
+
+One root-owned helper listens at `/var/run/keystitch-vhid.sock`. The socket is mode `0600` and owned by the permitted user; the helper checks `getpeereid`, and the Rust client verifies that the peer is root. The helper exits on EOF, malformed frames, driver loss, or termination and releases both keyboard and Fn reports before it removes its own socket. The foreground helper deliberately has no restart service, network port, configuration parser, or arbitrary action endpoint.
+
+- Server sends one byte `1` after the virtual keyboard becomes ready.
+- Client sends a fixed 35-byte frame: version `1`, USB modifier mask, Fn flag (0 or 1), then 32 keyboard-page usage bytes with zero for empty slots.
+- Each accepted report receives byte `1`. An ACK means the local dispatcher accepted the report, with no guarantee of foreground IME composition or hardware completion.
+- An empty snapshot releases all keys. Local I/O errors close the connection. A 32-key overflow fails closed. Removing a remote handle preserves keys still held by another handle.
+
+This prototype is foreground-only and one-client-at-a-time. Productization still requires managed helper startup, signed packaging and a recovery/watchdog design. Secure Input and compound modifiers with CGEvent pointer actions need real-device tests. Window-edge behavior, Windows key remapping, clipboard, mouse side buttons and Windows/Mac end-to-end testing remain outside this code change.
+
+## IME latency benchmark
+
+The `benchmark/` harness uses a separate virtual keyboard and a loopback browser page. It does not capture a physical keyboard or connect to the active KVM app. Build it from the repository root with `macos-vhid/benchmark/build.sh /absolute/path/to/Karabiner-DriverKit-VirtualHIDDevice`. Run `python3 target/keystitch-vhid-benchmark/test_server.py`, then in a separate terminal run `sudo target/keystitch-vhid-benchmark/run-with-daemon.sh session`. Open the loopback URL `http://127.0.0.1:49174/?browser=safari` or `?browser=chrome` and click the 0/20/50ms benchmark button. Each case sends 25 repetitions through the actual driver. The script requires a recent heartbeat from the foreground test field, aborting on blur. The temporary wrapper shuts down only the official daemon it started. Click the stop button after both browsers and stop the loopback server.
+
+The benchmark assumes Apple Korean 2-set plus ABC and a pre-existing macOS Fn+F19 input source shortcut. Either starting source is accepted (`가나abc` or `rksk뮻` per repetition). `0 ms` specifies the additional delay after the Fn-release report; the Fn+F19 chord itself still has press and release intervals. See the recorded comparison in `benchmark/results.md`.

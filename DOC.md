@@ -75,3 +75,7 @@ This ensures that
 - b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
 which ensures clients can only be controlled directly and not indirectly through other clients.
 
+
+## Experimental KeyStitch macOS Virtual HID backend
+
+The `macos-vhid` feature enables an explicit hybrid input backend on macOS. See [development instructions and protocol documentation](macos-vhid/README.md).

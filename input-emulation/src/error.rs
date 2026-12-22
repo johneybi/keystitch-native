@@ -52,6 +52,9 @@ pub enum EmulationCreationError {
     #[cfg(target_os = "macos")]
     #[error("macos: `{0}`")]
     MacOs(#[from] MacOSEmulationCreationError),
+    #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+    #[error("macos-vhid helper: `{0}`")]
+    MacOsVhid(io::Error),
     #[cfg(windows)]
     #[error("windows: `{0}`")]
     Windows(#[from] WindowsEmulationCreationError),

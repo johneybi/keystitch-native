@@ -27,6 +27,9 @@ mod libei;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+mod macos_vhid;
+
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
@@ -47,6 +50,8 @@ pub enum Backend {
     Windows,
     #[cfg(target_os = "macos")]
     MacOs,
+    #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+    MacOsVhid,
     Dummy,
 }
 
@@ -65,6 +70,8 @@ impl Display for Backend {
             Backend::Windows => write!(f, "windows"),
             #[cfg(target_os = "macos")]
             Backend::MacOs => write!(f, "macos"),
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            Backend::MacOsVhid => write!(f, "macos-vhid"),
             Backend::Dummy => write!(f, "dummy"),
         }
     }
@@ -105,6 +112,8 @@ impl InputEmulation {
             Backend::Windows => Box::new(windows::WindowsEmulation::new()?),
             #[cfg(target_os = "macos")]
             Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            Backend::MacOsVhid => Box::new(macos_vhid::MacOsVhid::new().await?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
         };
         Ok(Self {

@@ -1,0 +1,268 @@
+//! Opt-in hybrid backend: physical keyboard reports via the local privileged helper,
+//! upstream CGEvent pointer emulation in the unprivileged Lan Mouse process.
+use super::{Emulation, EmulationHandle, macos::MacOSEmulation};
+use crate::{EmulationCreationError, EmulationError};
+use async_trait::async_trait;
+use input_event::{Event, KeyboardEvent};
+use keycode::{KeyMap, KeyMapping};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    time::timeout,
+};
+
+const SOCKET: &str = "/var/run/keystitch-vhid.sock";
+const VERSION: u8 = 1;
+const REPORT_SIZE: usize = 35;
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Usage {
+    Keyboard(u8),
+    Fn,
+}
+
+fn usage(key: u32) -> Option<Usage> {
+    // Linux KEY_FN (not yet in the upstream enum) maps to Apple vendor top case.
+    if key == 464 {
+        return Some(Usage::Fn);
+    }
+    let evdev = u16::try_from(key).ok()?;
+    let mapping = KeyMap::from_key_mapping(KeyMapping::Evdev(evdev)).ok()?;
+    // The keycode crate stores usage without its page. Round-trip through the
+    // keyboard page to avoid interpreting consumer usages as unrelated keys.
+    let keyboard = KeyMap::from_usb_code(0x07, mapping.usb).ok()?;
+    if keyboard.evdev != evdev || !(4..=0xe7).contains(&keyboard.usb) {
+        return None;
+    }
+    Some(Usage::Keyboard(keyboard.usb as u8))
+}
+
+#[derive(Default)]
+struct Pressed(HashMap<EmulationHandle, BTreeSet<Usage>>);
+impl Pressed {
+    fn update(&mut self, handle: EmulationHandle, usage: Usage, down: bool) {
+        if let Some(keys) = self.0.get_mut(&handle) {
+            if down {
+                keys.insert(usage);
+            } else {
+                keys.remove(&usage);
+            }
+        }
+    }
+    fn report(&self) -> io::Result<[u8; REPORT_SIZE]> {
+        let mut frame = [0; REPORT_SIZE];
+        frame[0] = VERSION;
+        let keys: BTreeSet<_> = self.0.values().flat_map(|keys| keys.iter()).collect();
+        let mut index = 3;
+        for usage in keys {
+            match *usage {
+                Usage::Fn => frame[2] = 1,
+                Usage::Keyboard(code @ 0xe0..=0xe7) => frame[1] |= 1 << (code - 0xe0),
+                Usage::Keyboard(code) => {
+                    if index == REPORT_SIZE {
+                        return Err(io::Error::other(
+                            "Virtual HID report exceeds 32 simultaneous keys",
+                        ));
+                    }
+                    frame[index] = code;
+                    index += 1;
+                }
+            }
+        }
+        Ok(frame)
+    }
+}
+
+pub(crate) struct MacOsVhid {
+    pointer: MacOSEmulation,
+    socket: Option<UnixStream>,
+    pressed: Pressed,
+    last_report: Option<[u8; REPORT_SIZE]>,
+}
+impl MacOsVhid {
+    pub(crate) async fn new() -> Result<Self, EmulationCreationError> {
+        let pointer = MacOSEmulation::new()?;
+        let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(SOCKET))
+            .await
+            .map_err(|_| {
+                EmulationCreationError::MacOsVhid(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper connection timed out",
+                ))
+            })?
+            .map_err(EmulationCreationError::MacOsVhid)?;
+        if stream
+            .peer_cred()
+            .map_err(EmulationCreationError::MacOsVhid)?
+            .uid()
+            != 0
+        {
+            return Err(EmulationCreationError::MacOsVhid(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "helper must run as root",
+            )));
+        }
+        let ready = timeout(Duration::from_secs(15), stream.read_u8())
+            .await
+            .map_err(|_| {
+                EmulationCreationError::MacOsVhid(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "driver readiness timed out",
+                ))
+            })?
+            .map_err(EmulationCreationError::MacOsVhid)?;
+        if ready != VERSION {
+            return Err(EmulationCreationError::MacOsVhid(io::Error::other(
+                "incompatible helper protocol",
+            )));
+        }
+        Ok(Self {
+            pointer,
+            socket: Some(stream),
+            pressed: Pressed::default(),
+            last_report: None,
+        })
+    }
+    async fn flush(&mut self) -> io::Result<()> {
+        let Some(mut socket) = self.socket.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Virtual HID helper disconnected",
+            ));
+        };
+        // Taking ownership also closes the socket on failure or cancellation. The helper releases all keys on EOF.
+        let frame = self.pressed.report()?;
+        if self.last_report != Some(frame) {
+            send_report(&mut socket, &frame).await?;
+            self.last_report = Some(frame);
+        }
+        self.socket = Some(socket);
+        Ok(())
+    }
+}
+async fn send_report(socket: &mut UnixStream, frame: &[u8; REPORT_SIZE]) -> io::Result<()> {
+    timeout(IO_TIMEOUT, async {
+        socket.write_all(frame).await?;
+        if socket.read_u8().await? != VERSION {
+            return Err(io::Error::other("helper rejected HID report"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HID report timed out"))?
+}
+
+#[async_trait]
+impl Emulation for MacOsVhid {
+    async fn consume(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+    ) -> Result<(), EmulationError> {
+        match event {
+            Event::Pointer(_) => self.pointer.consume(event, handle).await,
+            Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
+                if let Some(usage) = usage(key) {
+                    self.pressed.update(handle, usage, state != 0);
+                    self.flush().await?;
+                } else {
+                    log::debug!("Virtual HID: unsupported evdev key {key}");
+                }
+                Ok(())
+            }
+            // Physical modifier key reports already carry the modifier bits.
+            Event::Keyboard(KeyboardEvent::Modifiers { .. }) => Ok(()),
+        }
+    }
+    async fn create(&mut self, handle: EmulationHandle) {
+        self.pressed.0.entry(handle).or_default();
+        self.pointer.create(handle).await;
+    }
+    async fn destroy(&mut self, handle: EmulationHandle) {
+        self.pressed.0.remove(&handle);
+        if let Err(e) = self.flush().await {
+            log::warn!("Virtual HID release: {e}");
+        }
+        self.pointer.destroy(handle).await;
+    }
+    async fn terminate(&mut self) {
+        self.pressed.0.clear();
+        if let Err(e) = self.flush().await {
+            log::warn!("Virtual HID shutdown: {e}");
+        }
+        self.socket.take();
+        self.pointer.terminate().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::scancode::Linux;
+    #[test]
+    fn physical_key_mappings() {
+        for (key, expected) in [
+            (Linux::KeyA, 4),
+            (Linux::KeyQ, 20),
+            (Linux::Key0, 39),
+            (Linux::KeyF19, 0x6e),
+            (Linux::KeyHanguel, 0x90),
+            (Linux::KeyHanja, 0x91),
+            (Linux::KeyRightalt, 0xe6),
+            (Linux::KeyLeftAlt, 0xe2),
+            (Linux::KeyRightmeta, 0xe7),
+        ] {
+            assert_eq!(usage(key as u32), Some(Usage::Keyboard(expected)));
+        }
+        assert_eq!(usage(464), Some(Usage::Fn));
+        assert_eq!(usage(u32::MAX), None);
+        assert_eq!(usage(Linux::KeyPlaypause as u32), None);
+    }
+    #[test]
+    fn chord_and_multiple_handles_release_independently() {
+        let mut p = Pressed::default();
+        for id in [1, 2] {
+            p.0.insert(id, BTreeSet::new());
+        }
+        p.update(1, Usage::Fn, true);
+        p.update(1, Usage::Keyboard(0x6e), true);
+        p.update(1, Usage::Keyboard(0xe3), true);
+        p.update(2, Usage::Keyboard(0xe3), true);
+        assert_eq!(&p.report().unwrap()[..5], &[1, 8, 1, 0x6e, 0]);
+        p.0.remove(&1);
+        assert_eq!(&p.report().unwrap()[..5], &[1, 8, 0, 0, 0]);
+        p.0.remove(&2);
+        assert_eq!(&p.report().unwrap()[..5], &[1, 0, 0, 0, 0]);
+    }
+    #[test]
+    fn too_many_keys_fails_closed() {
+        let mut p = Pressed::default();
+        p.0.insert(1, (4..37).map(Usage::Keyboard).collect());
+        assert!(p.report().is_err());
+    }
+
+    #[tokio::test]
+    async fn socket_reports_require_protocol_ack() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let frame = Pressed::default().report().unwrap();
+        let responder = async {
+            let mut received = [0; REPORT_SIZE];
+            server.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, frame);
+            server.write_u8(VERSION).await.unwrap();
+            server.read_exact(&mut received).await.unwrap();
+            server.write_u8(0).await.unwrap();
+        };
+        let sender = async {
+            assert!(send_report(&mut client, &frame).await.is_ok());
+            assert!(send_report(&mut client, &frame).await.is_err());
+        };
+        tokio::join!(responder, sender);
+    }
+}

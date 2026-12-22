@@ -74,6 +74,7 @@ windows = { version = "0.61.2", features = [
 ] }
 
 [features]
+macos-vhid = []
 default = ["wlroots", "x11", "remote_desktop_portal", "libei"]
 wlroots = [
     "dep:wayland-client",

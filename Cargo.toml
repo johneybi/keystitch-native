@@ -73,6 +73,7 @@ notify = "8.2.0"
 libc = "0.2.148"
 
 [features]
+macos-vhid = ["input-emulation/macos-vhid"]
 default = [
     "gtk",
     "gtk_wayland_window_id",

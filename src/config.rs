@@ -212,6 +212,9 @@ pub enum EmulationBackend {
     #[cfg(target_os = "macos")]
     #[serde(rename = "macos")]
     MacOs,
+    #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+    #[serde(rename = "macos-vhid")]
+    MacOsVhid,
     #[serde(rename = "dummy")]
     Dummy,
 }
@@ -231,6 +234,8 @@ impl From<EmulationBackend> for input_emulation::Backend {
             EmulationBackend::Windows => Self::Windows,
             #[cfg(target_os = "macos")]
             EmulationBackend::MacOs => Self::MacOs,
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            EmulationBackend::MacOsVhid => Self::MacOsVhid,
             EmulationBackend::Dummy => Self::Dummy,
         }
     }
@@ -251,6 +256,8 @@ impl Display for EmulationBackend {
             EmulationBackend::Windows => write!(f, "windows"),
             #[cfg(target_os = "macos")]
             EmulationBackend::MacOs => write!(f, "macos"),
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            EmulationBackend::MacOsVhid => write!(f, "macos-vhid"),
             EmulationBackend::Dummy => write!(f, "dummy"),
         }
     }
