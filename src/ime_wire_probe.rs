@@ -24,7 +24,7 @@ use webrtc_dtls::{
 };
 use webrtc_util::Conn;
 
-const ROUNDS: usize = 3;
+const DEFAULT_ROUNDS: usize = 3;
 const LIMIT: Duration = Duration::from_secs(90);
 
 #[derive(Parser)]
@@ -41,6 +41,8 @@ enum Command {
         destination: SocketAddr,
         cert: PathBuf,
         peer_fingerprint: String,
+        #[arg(long, default_value_t = DEFAULT_ROUNDS, value_parser = parse_rounds)]
+        rounds: usize,
     },
     Receive {
         port: u16,
@@ -48,7 +50,16 @@ enum Command {
         peer_fingerprint: String,
         #[arg(long)]
         arm_file: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_ROUNDS, value_parser = parse_rounds)]
+        rounds: usize,
     },
+}
+
+fn parse_rounds(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(n @ (3 | 25)) => Ok(n),
+        _ => Err("rounds must be 3 or 25".into()),
+    }
 }
 
 fn event(key: Linux, state: u8) -> Event {
@@ -62,10 +73,10 @@ fn tap(key: Linux) -> [Event; 2] {
     [event(key, 1), event(key, 0)]
 }
 
-fn fixture(physical: bool) -> Vec<Event> {
+fn fixture(physical: bool, rounds: usize) -> Vec<Event> {
     use Linux::*;
     let mut events = Vec::new();
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         events.extend(tap(if physical { KeyRightalt } else { KeyHanguel }));
         for key in [KeyR, KeyK, KeyS, KeyK] {
             events.extend(tap(key));
@@ -77,10 +88,10 @@ fn fixture(physical: bool) -> Vec<Event> {
     }
     events
 }
-fn mapped_fixture() -> Vec<Event> {
+fn mapped_fixture(rounds: usize) -> Vec<Event> {
     let mut remap = ImeRemap::default();
     let now = Instant::now();
-    fixture(true)
+    fixture(true, rounds)
         .into_iter()
         .enumerate()
         .flat_map(|(i, e)| remap.consume(e, now + Duration::from_millis(i as u64)))
@@ -100,16 +111,18 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             destination,
             cert,
             peer_fingerprint,
-        } => timeout(LIMIT, send(destination, &cert, peer_fingerprint)).await?,
+            rounds,
+        } => timeout(LIMIT, send(destination, &cert, peer_fingerprint, rounds)).await?,
         Command::Receive {
             port,
             cert,
             peer_fingerprint,
             arm_file,
+            rounds,
         } => {
             timeout(
                 LIMIT,
-                receive(port, &cert, peer_fingerprint, arm_file.as_deref()),
+                receive(port, &cert, peer_fingerprint, arm_file.as_deref(), rounds),
             )
             .await?
         }
@@ -120,6 +133,7 @@ async fn send(
     destination: SocketAddr,
     cert: &Path,
     peer: String,
+    rounds: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     udp.connect(destination).await?;
@@ -151,9 +165,10 @@ async fn send(
     if !matches!(ProtoEvent::try_from(buf)?, ProtoEvent::Ack(0)) {
         return Err(io::Error::other("missing enter ACK").into());
     }
-    let events = mapped_fixture();
+    let events = mapped_fixture(rounds);
     for event in &events {
         send(ProtoEvent::Input(*event)).await?;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     send(ProtoEvent::Leave(1)).await?;
     buf.fill(0);
@@ -163,7 +178,7 @@ async fn send(
     }
     conn.close().await?;
     println!(
-        "WIRE_SEND_OK: {} events, {ROUNDS} bidirectional sequences",
+        "WIRE_SEND_OK: {} events, {rounds} bidirectional sequences",
         events.len()
     );
     Ok(())
@@ -174,6 +189,7 @@ async fn receive(
     cert: &Path,
     peer: String,
     arm_file: Option<&Path>,
+    rounds: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut listener = LanMouseListener::new(
         port,
@@ -185,7 +201,7 @@ async fn receive(
     )
     .await?;
     println!("WIRE_RECEIVER_READY port={port}");
-    let expected = fixture(false);
+    let expected = fixture(false, rounds);
     let mut events = Vec::new();
     let mut active = None;
     let result = async {
@@ -208,11 +224,11 @@ async fn receive(
                         }
                         listener.reply(addr, ProtoEvent::Ack(1)).await;
                         println!(
-                            "WIRE_RECEIVE_OK: {} events, {ROUNDS} bidirectional sequences",
+                            "WIRE_RECEIVE_OK: {} events, {rounds} bidirectional sequences",
                             events.len()
                         );
                         if let Some(path) = arm_file {
-                            replay_hid(&events, path).await?;
+                            replay_hid(&events, path, rounds).await?;
                         }
                         return Ok(());
                     }
@@ -228,12 +244,16 @@ async fn receive(
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
-async fn replay_hid(events: &[Event], arm_file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn replay_hid(
+    events: &[Event],
+    arm_file: &Path,
+    rounds: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    fn armed(path: &Path) -> Option<String> {
+    fn armed(path: &Path, rounds: usize) -> Option<String> {
         let text = std::fs::read_to_string(path).ok()?;
         let parts: Vec<_> = text.split_whitespace().collect();
-        if parts.len() != 5 || parts[1] != "fn-f19" || parts[2] != "3" {
+        if parts.len() != 5 || parts[1] != "fn-f19" || parts[2].parse::<usize>().ok()? != rounds {
             return None;
         }
         let expiry = parts[4].parse::<u128>().ok()?;
@@ -246,9 +266,10 @@ async fn replay_hid(events: &[Event], arm_file: &Path) -> Result<(), Box<dyn std
     let mut emulation = input_emulation::InputEmulation::new_vhid_keyboard_probe().await?;
     emulation.create(1).await;
     let result: Result<(), Box<dyn std::error::Error>> = async {
-        let id = armed(arm_file).ok_or_else(|| io::Error::other("focus heartbeat missing"))?;
+        let id =
+            armed(arm_file, rounds).ok_or_else(|| io::Error::other("focus heartbeat missing"))?;
         for event in events {
-            if armed(arm_file).as_ref() != Some(&id) {
+            if armed(arm_file, rounds).as_ref() != Some(&id) {
                 return Err(io::Error::other("focus heartbeat lost").into());
             }
             emulation.consume(*event, 1).await?;
@@ -268,7 +289,11 @@ async fn replay_hid(events: &[Event], arm_file: &Path) -> Result<(), Box<dyn std
     Ok(())
 }
 #[cfg(not(all(target_os = "macos", feature = "macos-vhid")))]
-async fn replay_hid(_events: &[Event], _arm_file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn replay_hid(
+    _events: &[Event],
+    _arm_file: &Path,
+    _rounds: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     Err(io::Error::other("HID replay requires macOS and the macos-vhid feature").into())
 }
 
@@ -277,6 +302,8 @@ mod tests {
     use super::*;
     #[test]
     fn fixed_fixture_is_identical_after_remapping() {
-        assert_eq!(mapped_fixture(), fixture(false));
+        for rounds in [3, 25] {
+            assert_eq!(mapped_fixture(rounds), fixture(false, rounds));
+        }
     }
 }

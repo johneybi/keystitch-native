@@ -204,7 +204,11 @@ async fn play_fn_f19(socket: &mut UnixStream, base: [u8; REPORT_SIZE]) -> io::Re
     frame[3] = 0;
     send_report(socket, &frame).await?;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    send_report(socket, &base).await
+    send_report(socket, &base).await?;
+    // A dispatcher ACK does not guarantee that the foreground IME has switched.
+    // Keep queued typing behind a short guard measured by the browser harness.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    Ok(())
 }
 
 #[async_trait]
@@ -355,6 +359,6 @@ mod tests {
             play_fn_f19(&mut client, base).await.unwrap();
         };
         tokio::join!(responder, sender);
-        assert!(start.elapsed() >= Duration::from_millis(75));
+        assert!(start.elapsed() >= Duration::from_millis(95));
     }
 }
