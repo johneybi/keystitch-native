@@ -1,0 +1,20 @@
+{
+  "tested_commit": "72a9bfe63649cdb2bce4f2e52ddd45133ca2c13b",
+  "sender": "Windows native ime-wire-probe.exe (GNU toolchain)",
+  "receiver": "Mac ime-wire-probe, production Virtual HID keyboard path",
+  "browser": "Chrome",
+  "field": "textarea",
+  "input_source": "Apple Korean 2-set / ABC",
+  "initial_source": "Korean",
+  "guard_ms": 20,
+  "rounds": 25,
+  "input_source_switches": 50,
+  "wire_events": 450,
+  "sender_exit": 0,
+  "receiver_exit": 0,
+  "expected": "rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻",
+  "actual": "rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻rksk뮻",
+  "matches": true,
+  "old_kvm_connection": "ESTABLISHED on Windows after the test",
+  "time": 1797924445.113794
+}
