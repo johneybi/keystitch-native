@@ -3,7 +3,7 @@
 use super::{Emulation, EmulationHandle, macos::MacOSEmulation};
 use crate::{EmulationCreationError, EmulationError};
 use async_trait::async_trait;
-use input_event::{Event, KeyboardEvent};
+use input_event::{Event, KeyboardEvent, scancode::Linux};
 use keycode::{KeyMap, KeyMapping};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -84,9 +84,10 @@ pub(crate) struct MacOsVhid {
     socket: Option<UnixStream>,
     pressed: Pressed,
     last_report: Option<[u8; REPORT_SIZE]>,
+    fn_f19_switch: bool,
 }
 impl MacOsVhid {
-    pub(crate) async fn new() -> Result<Self, EmulationCreationError> {
+    pub(crate) async fn new(fn_f19_switch: bool) -> Result<Self, EmulationCreationError> {
         let pointer = MacOSEmulation::new()?;
         let stream = connect_helper().await?;
         Ok(Self {
@@ -94,6 +95,7 @@ impl MacOsVhid {
             socket: Some(stream),
             pressed: Pressed::default(),
             last_report: None,
+            fn_f19_switch,
         })
     }
     async fn flush(&mut self) -> io::Result<()> {
@@ -109,6 +111,25 @@ impl MacOsVhid {
             send_report(&mut socket, &frame).await?;
             self.last_report = Some(frame);
         }
+        self.socket = Some(socket);
+        Ok(())
+    }
+    async fn switch_input_source(&mut self) -> io::Result<()> {
+        let base = self.pressed.report()?;
+        if base[1..].iter().any(|&byte| byte != 0) {
+            log::warn!("Virtual HID input-source tap skipped while another key is held");
+            return Ok(());
+        }
+        let Some(mut socket) = self.socket.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Virtual HID helper disconnected",
+            ));
+        };
+        // Local timing matches the hardware benchmark. Subsequent remote key events
+        // remain queued until Fn releases. Cancellation closes the socket (all keys up).
+        play_fn_f19(&mut socket, base).await?;
+        self.last_report = Some(base);
         self.socket = Some(socket);
         Ok(())
     }
@@ -163,6 +184,20 @@ async fn send_report(socket: &mut UnixStream, frame: &[u8; REPORT_SIZE]) -> io::
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HID report timed out"))?
 }
 
+async fn play_fn_f19(socket: &mut UnixStream, base: [u8; REPORT_SIZE]) -> io::Result<()> {
+    let mut frame = base;
+    frame[2] = 1;
+    send_report(socket, &frame).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    frame[3] = 0x6e;
+    send_report(socket, &frame).await?;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    frame[3] = 0;
+    send_report(socket, &frame).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    send_report(socket, &base).await
+}
+
 #[async_trait]
 impl Emulation for MacOsVhid {
     async fn consume(
@@ -173,6 +208,12 @@ impl Emulation for MacOsVhid {
         match event {
             Event::Pointer(_) => self.pointer.consume(event, handle).await,
             Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
+                if self.fn_f19_switch && key == Linux::KeyHanguel as u32 {
+                    if state == 1 {
+                        self.switch_input_source().await?;
+                    }
+                    return Ok(());
+                }
                 if let Some(usage) = usage(key) {
                     self.pressed.update(handle, usage, state != 0);
                     self.flush().await?;
@@ -209,7 +250,6 @@ impl Emulation for MacOsVhid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use input_event::scancode::Linux;
     #[test]
     fn physical_key_mappings() {
         for (key, expected) in [
@@ -278,5 +318,25 @@ mod tests {
         send_report(&mut socket, &Pressed::default().report().unwrap())
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    async fn fn_f19_reports_are_serial_and_release_before_next_key() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let base = Pressed::default().report().unwrap();
+        let start = std::time::Instant::now();
+        let responder = async {
+            for (fn_bit, key) in [(1, 0), (1, 0x6e), (1, 0), (0, 0)] {
+                let mut received = [0; REPORT_SIZE];
+                server.read_exact(&mut received).await.unwrap();
+                assert_eq!((&received[..4]), &[VERSION, 0, fn_bit, key]);
+                assert!(received[4..].iter().all(|&v| v == 0));
+                server.write_u8(VERSION).await.unwrap();
+            }
+        };
+        let sender = async {
+            play_fn_f19(&mut client, base).await.unwrap();
+        };
+        tokio::join!(responder, sender);
+        assert!(start.elapsed() >= Duration::from_millis(75));
     }
 }

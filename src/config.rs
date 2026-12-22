@@ -66,6 +66,7 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
+    macos_ime_remap: Option<bool>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -216,6 +217,10 @@ pub enum EmulationBackend {
     #[serde(rename = "macos-vhid")]
     #[value(name = "macos-vhid")]
     MacOsVhid,
+    #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+    #[serde(rename = "macos-vhid-fn-f19")]
+    #[value(name = "macos-vhid-fn-f19")]
+    MacOsVhidFnF19,
     #[serde(rename = "dummy")]
     Dummy,
 }
@@ -237,6 +242,8 @@ impl From<EmulationBackend> for input_emulation::Backend {
             EmulationBackend::MacOs => Self::MacOs,
             #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
             EmulationBackend::MacOsVhid => Self::MacOsVhid,
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            EmulationBackend::MacOsVhidFnF19 => Self::MacOsVhidFnF19,
             EmulationBackend::Dummy => Self::Dummy,
         }
     }
@@ -259,6 +266,8 @@ impl Display for EmulationBackend {
             EmulationBackend::MacOs => write!(f, "macos"),
             #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
             EmulationBackend::MacOsVhid => write!(f, "macos-vhid"),
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            EmulationBackend::MacOsVhidFnF19 => write!(f, "macos-vhid-fn-f19"),
             EmulationBackend::Dummy => write!(f, "dummy"),
         }
     }
@@ -507,6 +516,14 @@ impl Config {
             .flatten()
             .map(From::<TomlClient>::from)
             .collect()
+    }
+
+    /// Explicitly enable the Windows-to-Mac Right Alt/Hangul tap-hold profile.
+    pub fn macos_ime_remap(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.macos_ime_remap)
+            .unwrap_or(false)
     }
 
     /// release bind for returning control to the host

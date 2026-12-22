@@ -162,6 +162,7 @@ impl Service {
             capture_backend,
             conn,
             config.release_bind(),
+            config.macos_ime_remap(),
             Arc::clone(&capture_window_id),
             notify_window_id.clone(),
         );
@@ -348,6 +349,7 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.capture.set_ime_remap(self.config.macos_ime_remap());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()

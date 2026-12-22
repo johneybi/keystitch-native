@@ -52,6 +52,8 @@ pub enum Backend {
     MacOs,
     #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
     MacOsVhid,
+    #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+    MacOsVhidFnF19,
     Dummy,
 }
 
@@ -72,6 +74,8 @@ impl Display for Backend {
             Backend::MacOs => write!(f, "macos"),
             #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
             Backend::MacOsVhid => write!(f, "macos-vhid"),
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            Backend::MacOsVhidFnF19 => write!(f, "macos-vhid-fn-f19"),
             Backend::Dummy => write!(f, "dummy"),
         }
     }
@@ -113,7 +117,9 @@ impl InputEmulation {
             #[cfg(target_os = "macos")]
             Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
             #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
-            Backend::MacOsVhid => Box::new(macos_vhid::MacOsVhid::new().await?),
+            Backend::MacOsVhid => Box::new(macos_vhid::MacOsVhid::new(false).await?),
+            #[cfg(all(target_os = "macos", feature = "macos-vhid"))]
+            Backend::MacOsVhidFnF19 => Box::new(macos_vhid::MacOsVhid::new(true).await?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
         };
         Ok(Self {

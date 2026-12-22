@@ -41,3 +41,14 @@ This prototype is foreground-only and one-client-at-a-time. Productization still
 The `benchmark/` harness uses a separate virtual keyboard and a loopback browser page. It does not capture a physical keyboard or connect to the active KVM app. Build it from the repository root with `macos-vhid/benchmark/build.sh /absolute/path/to/Karabiner-DriverKit-VirtualHIDDevice`. Run `python3 target/keystitch-vhid-benchmark/test_server.py`, then in a separate terminal run `sudo target/keystitch-vhid-benchmark/run-with-daemon.sh session`. Open the loopback URL `http://127.0.0.1:49174/?browser=safari` or `?browser=chrome` and click the 0/20/50ms benchmark button. Each case sends 25 repetitions through the actual driver. The script requires a recent heartbeat from the foreground test field, aborting on blur. The temporary wrapper shuts down only the official daemon it started. Click the stop button after both browsers and stop the loopback server.
 
 The benchmark assumes Apple Korean 2-set plus ABC and a pre-existing macOS Fn+F19 input source shortcut. Either starting source is accepted (`가나abc` or `rksk뮻` per repetition). `0 ms` specifies the additional delay after the Fn-release report; the Fn+F19 chord itself still has press and release intervals. See the recorded comparison in `benchmark/results.md`.
+
+## Windows sender profile (stage 3)
+
+For a dedicated Windows-to-Mac test config set `macos_ime_remap = true` at the top level of the sender TOML. It is opt-in and currently applies to all outgoing captures in that configuration. Keep a separate config for other destinations. The Windows capture layer normalizes the Korean virtual-key/scan variants and standard Right Alt/Ctrl. `LAN_MOUSE_LOG_LEVEL=trace` logs the raw hook VK, scan and flags only during remote capture.
+
+- Right Alt or Hangul tapped within 200 ms emits a logical Hangul key tap. If another key, a mouse click or scrolling intervenes, or the timeout elapses, it emits Right Command instead. Mouse movement alone does not promote the tap.
+- Select `emulation_backend = "macos-vhid-fn-f19"` on the Mac when its existing input-source shortcut is Fn+F19. The receiver serializes the native Fn/F19 press/release reports at the measured 20/35/20 ms cadence, then forwards subsequent keystrokes without an additional sleep.
+- `macos-vhid` continues to send physical LANG1 for users whose system recognizes that usage. Both profiles leave the Mac input-source shortcut settings in OS control.
+- On leave or disconnect, the sender cancels pending taps and releases the keys it actually emitted; release-bind handling still uses physical keys. The underlying DTLS UDP transport retains its existing loss/reordering limitations.
+
+2026-12-22: the real root helper socket handshake and empty report ACK passed on Mac with UID 501. The helper exited and removed its socket. No non-empty HID input was sent in this handshake probe.

@@ -16,7 +16,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::LanMouseConnection;
+use crate::{connect::LanMouseConnection, ime_remap::ImeRemap};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -70,6 +70,7 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    SetImeRemap(bool),
 }
 
 impl Capture {
@@ -77,6 +78,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        ime_remap: bool,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
@@ -93,6 +95,7 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            ime_remap: ime_remap.then(ImeRemap::default),
             window_identifier,
             notify_startup,
         };
@@ -147,6 +150,10 @@ impl Capture {
         self.event_rx.recv().await.expect("channel closed")
     }
 
+    pub(crate) fn set_ime_remap(&mut self, enabled: bool) {
+        let _ = self.request_tx.send(CaptureRequest::SetImeRemap(enabled));
+    }
+
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
@@ -179,6 +186,7 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    ime_remap: Option<ImeRemap>,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     notify_startup: Option<CancellationToken>,
 }
@@ -232,6 +240,7 @@ impl CaptureTask {
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
                         CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::SetImeRemap(enabled) => self.ime_remap = enabled.then(ImeRemap::default),
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
@@ -263,10 +272,13 @@ impl CaptureTask {
         }
 
         let r = self.do_capture_session(&mut capture).await;
-
+        if self.active_client.is_some() {
+            if let Err(e) = self.release_capture(&mut capture).await {
+                log::warn!("capture shutdown release: {e}");
+            }
+        }
         // FIXME replace with async drop when stabilized
         capture.terminate().await?;
-
         r
     }
 
@@ -286,7 +298,19 @@ impl CaptureTask {
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
         loop {
+            let deadline = self.ime_remap.as_ref().and_then(ImeRemap::deadline);
             tokio::select! {
+                _ = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let (Some(handle), Some(remap)) = (self.active_client, self.ime_remap.as_mut()) {
+                        let events = remap.expire(Instant::now());
+                        self.send_input_events(capture, handle, events).await?;
+                    }
+                },
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
@@ -302,7 +326,7 @@ impl CaptureTask {
 
                     match event {
                         // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
+                        ProtoEvent::Ack(_) if self.active_client == Some(handle) => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
                         }
@@ -335,6 +359,12 @@ impl CaptureTask {
                         self.remove_capture(h);
                         capture.destroy(h).await?;
                     }
+                    CaptureRequest::SetImeRemap(enabled) => {
+                        if enabled != self.ime_remap.is_some() {
+                            self.release_capture(capture).await?;
+                            self.ime_remap = enabled.then(ImeRemap::default);
+                        }
+                    },
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
@@ -378,6 +408,10 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+            if self.ime_remap.is_some() && self.active_client.is_some() {
+                // A new capture must never inherit an outstanding tap or held modifier.
+                return self.release_capture(capture).await;
+            }
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.event_tx
@@ -392,7 +426,16 @@ impl CaptureTask {
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
+                State::Sending => {
+                    if let Some(remap) = self.ime_remap.as_mut() {
+                        if self.active_client != Some(handle) {
+                            return Ok(());
+                        }
+                        let events = remap.consume(e, Instant::now());
+                        return self.send_input_events(capture, handle, events).await;
+                    }
+                    ProtoEvent::Input(e)
+                }
             },
         };
 
@@ -408,7 +451,25 @@ impl CaptureTask {
         Ok(())
     }
 
+    async fn send_input_events(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        events: Vec<Event>,
+    ) -> Result<(), CaptureError> {
+        for event in events {
+            if let Err(e) = self.conn.send(ProtoEvent::Input(event), handle).await {
+                log::warn!("releasing capture: {e}");
+                return self.release_capture(capture).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.state = State::WaitingForAck;
+        let mapped_releases = self.ime_remap.as_mut().map(ImeRemap::release_all);
+        let physical_keys = capture.take_pressed_keys();
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -428,13 +489,20 @@ impl CaptureTask {
             // then runs every subsequent keystroke through those held
             // mods until its watchdog times out (1+ s) or our Leave
             // arrives — and Leave can be lost over UDP/DTLS.
-            for key in capture.take_pressed_keys() {
-                let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key: key as u32,
-                    state: 0,
-                }));
-                if let Err(e) = self.conn.send(key_up, handle).await {
+            let releases = mapped_releases.unwrap_or_else(|| {
+                physical_keys
+                    .into_iter()
+                    .map(|key| {
+                        Event::Keyboard(KeyboardEvent::Key {
+                            time: 0,
+                            key: key as u32,
+                            state: 0,
+                        })
+                    })
+                    .collect()
+            });
+            for event in releases {
+                if let Err(e) = self.conn.send(ProtoEvent::Input(event), handle).await {
                     log::warn!("failed to send key-up to client {handle}: {e}");
                 }
             }
