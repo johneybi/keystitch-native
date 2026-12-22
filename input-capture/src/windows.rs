@@ -4,8 +4,8 @@ use event_thread::EventThread;
 use futures::Stream;
 use std::pin::Pin;
 
+use crate::event_queue::{self, EventReceiver};
 use std::task::ready;
-use tokio::sync::mpsc::{Receiver, channel};
 
 use super::{Capture, CaptureError, CaptureEvent, Position};
 
@@ -13,7 +13,7 @@ mod display_util;
 mod event_thread;
 
 pub struct WindowsInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
+    event_rx: EventReceiver,
     event_thread: EventThread,
 }
 
@@ -41,7 +41,7 @@ impl Capture for WindowsInputCapture {
 
 impl WindowsInputCapture {
     pub(crate) fn new() -> Self {
-        let (event_tx, event_rx) = channel(10);
+        let (event_tx, event_rx) = event_queue::channel();
         let event_thread = EventThread::new(event_tx);
         Self {
             event_thread,

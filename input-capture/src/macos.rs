@@ -1,5 +1,8 @@
 use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
-use crate::edge_guard::EdgeGuard;
+use crate::{
+    edge_guard::EdgeGuard,
+    event_queue::{self, EventReceiver, EventSender},
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -26,6 +29,7 @@ use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
 use once_cell::unsync::Lazy;
 use std::{
+    cell::RefCell,
     collections::HashSet,
     ffi::{CString, c_char},
     pin::Pin,
@@ -35,7 +39,7 @@ use std::{
 };
 use tokio::sync::{
     Mutex,
-    mpsc::{self, Receiver, Sender},
+    mpsc::{self, Sender},
     oneshot,
 };
 
@@ -434,7 +438,7 @@ fn get_events(
 fn create_event_tap<'a>(
     client_state: Arc<Mutex<InputCaptureState>>,
     notify_tx: Sender<ProducerEvent>,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: EventSender,
 ) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
     // Shared slot for the tap's mach port pointer. Stored as `usize`
     // because raw pointers aren't `Send`, but the integer
@@ -461,6 +465,7 @@ fn create_event_tap<'a>(
         CGEventType::FlagsChanged,
     ];
 
+    let event_tx = RefCell::new(event_tx);
     let event_tap_callback = move |_proxy: CGEventTapProxy,
                                    event_type: CGEventType,
                                    cg_ev: &CGEvent| {
@@ -555,11 +560,12 @@ fn create_event_tap<'a>(
         // Do not hold the capture state lock while waiting for channel space.
         drop(state);
         if let Some(pos) = capture_position {
-            res_events.iter().for_each(|e| {
-                // error must be ignored, since the event channel
-                // may already be closed when the InputCapture instance is dropped.
-                let _ = event_tx.blocking_send((pos, *e));
-            });
+            for event in res_events {
+                if !event_tx.borrow_mut().send(pos, event) {
+                    let _ = client_state.blocking_lock().release_current();
+                    return CallbackResult::Keep;
+                }
+            }
             // Returning Drop should stop the event from being processed
             // but core fundation still returns the event
             cg_ev.set_type(CGEventType::Null);
@@ -599,7 +605,7 @@ fn create_event_tap<'a>(
 
 fn event_tap_thread(
     client_state: Arc<Mutex<InputCaptureState>>,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: EventSender,
     notify_tx: Sender<ProducerEvent>,
     ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
     exit: oneshot::Sender<()>,
@@ -675,7 +681,7 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
 }
 
 pub struct MacOSInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
+    event_rx: EventReceiver,
     state: Arc<Mutex<InputCaptureState>>,
     run_loop: CFRunLoop,
 }
@@ -685,7 +691,7 @@ impl MacOSInputCapture {
         request_macos_capture_permissions()?;
 
         let state = Arc::new(Mutex::new(InputCaptureState::new()?));
-        let (event_tx, event_rx) = mpsc::channel(32);
+        let (event_tx, event_rx) = event_queue::channel();
         let (notify_tx, mut notify_rx) = mpsc::channel(32);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tap_exit_tx, mut tap_exit_rx) = oneshot::channel();

@@ -17,6 +17,8 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 #[cfg(any(windows, target_os = "macos", test))]
 mod edge_guard;
 pub mod error;
+#[cfg(any(windows, target_os = "macos", test))]
+mod event_queue;
 
 #[cfg(libei)]
 mod libei;
