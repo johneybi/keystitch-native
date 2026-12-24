@@ -4,6 +4,22 @@
 
 KeyStitch Native is a GPL-3.0-or-later derivative of [Lan Mouse](https://github.com/feschber/lan-mouse), developed to make cross-platform input feel reliable on a Windows/Mac desk. This repository preserves the upstream history and the subsequent KeyStitch work. The earlier Barrier-based KeyStitch experiment is a separate codebase.
 
+[Local beta guide](packaging/BETA.md) · [Cross-host input evidence](macos-vhid/README.md)
+
+## A keystroke across two operating systems
+
+```mermaid
+flowchart LR
+    A["Windows keyboard and mouse"] --> B["IME and input mapping"]
+    B --> C["Authenticated input handoff"]
+    C --> D["macOS Virtual HID"]
+    D --> E["Native key and pointer events"]
+```
+
+*Implementation overview for the Windows sender and macOS receiver. The source preserves the upstream Lan Mouse transport and adds the KeyStitch mapping, native HID and session behavior.*
+
+The authenticated Windows-to-Mac wire replay verified 450 input events and 50 input-source switches in a documented test. The integrated first-key race led to a measured 20 ms post-switch timing guard for the explicit Fn+F19 profile. [Cross-host and local replay results](macos-vhid/README.md)
+
 ## What I built
 
 - Native macOS Virtual HID keyboard emulation with explicit input-source switching and a measured first-keystroke guard.
@@ -26,6 +42,13 @@ The measured experiments document the keyboard/IME path through Virtual HID, the
 ## Source verification
 
 A clean Windows GNU checkout of the beta source passed 17 library unit tests and three isolated authenticated TCP/UDP loopback tests. The loopback cases use synthetic events and dummy input emulation, with no system clipboard access.
+
+```text
+test result: ok. 17 passed; 0 failed; 3 ignored
+test result: ok. 3 passed; 0 failed; 0 ignored
+```
+
+The beta has no dedicated configuration GUI yet. Its representative evidence is the native input pipeline, the source tests and the recorded physical cross-host evaluation.
 
 ```sh
 cargo test --locked --no-default-features --lib
