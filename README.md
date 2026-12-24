@@ -1,10 +1,32 @@
 # KeyStitch Native
 
-**Windows-to-Mac keyboard, mouse, and clipboard sharing · Rust personal beta**
+```text
+Ctrl ─── KeyStitch ─── ⌘
+```
 
-KeyStitch Native is a GPL-3.0-or-later derivative of [Lan Mouse](https://github.com/feschber/lan-mouse), developed to make cross-platform input feel reliable on a Windows/Mac desk. This repository preserves the upstream history and the subsequent KeyStitch work. The earlier Barrier-based KeyStitch experiment is a separate codebase.
+**One keyboard. Two computers.**
 
-[Local beta guide](packaging/BETA.md) · [Cross-host input evidence](macos-vhid/README.md)
+> Share your Windows keyboard, mouse, and clipboard with your Mac.
+
+[Beta setup](packaging/BETA.md) · [Input tests](macos-vhid/README.md) · [Source & license](#upstream-and-license)
+
+## The first letter
+
+The same four keys tell you which input source your Mac is using.
+
+<kbd>r</kbd> <kbd>k</kbd> <kbd>s</kbd> <kbd>k</kbd>  →  **가나** in Korean (2-set)  ·  **rksk** in English
+
+Switch from English to Korean and start typing immediately. Sometimes the Mac still types **r** when you expect **ㄱ**.
+
+> The shortcut had finished. macOS was still switching languages.
+
+## A 20 ms pause
+
+With the `Fn+F19` shortcut, KeyStitch waits **20 ms** after releasing Fn before it sends the next key to the Mac’s virtual keyboard.
+
+In a [Windows-to-Mac replay](macos-vhid/README.md#actual-windows-to-mac-wire-and-browser-result), all **25 rounds** matched the expected text across 50 language switches and 450 input events.
+
+In a separate [physical keyboard test](macos-vhid/README.md#physical-windows-keyboard-and-mouse-session), both Chrome and Safari on the Mac received **가나abc** exactly as typed on the Windows keyboard.
 
 ## A keystroke across two operating systems
 
@@ -15,10 +37,6 @@ flowchart LR
     C --> D["macOS Virtual HID"]
     D --> E["Native key and pointer events"]
 ```
-
-*Implementation overview for the Windows sender and macOS receiver. The source preserves the upstream Lan Mouse transport and adds the KeyStitch mapping, native HID and session behavior.*
-
-The authenticated Windows-to-Mac wire replay verified 450 input events and 50 input-source switches in a documented test. The integrated first-key race led to a measured 20 ms post-switch timing guard for the explicit Fn+F19 profile. [Cross-host and local replay results](macos-vhid/README.md)
 
 ## What I built
 
@@ -62,6 +80,8 @@ Source snapshot: **0.2.0-beta.1**. The current personal beta is Windows sender �
 For configuration, native build, and rollback steps, see [the beta guide](packaging/BETA.md). No public installer is attached to this source snapshot.
 
 ## Upstream and license
+
+KeyStitch Native is a GPL-3.0-or-later derivative of [Lan Mouse](https://github.com/feschber/lan-mouse), developed to make cross-platform input feel reliable on a Windows/Mac desk. This repository preserves the upstream history and the subsequent KeyStitch work. The earlier Barrier-based KeyStitch experiment is a separate codebase.
 
 - Built on [Lan Mouse](https://github.com/feschber/lan-mouse), base commit [`d271ff6`](https://github.com/feschber/lan-mouse/commit/d271ff63b73976a015d2c7917ef3ebf605f0d81d).
 - [Preserved Lan Mouse documentation](UPSTREAM.md) includes upstream capabilities and the fork's extended configuration examples.
