@@ -1,5 +1,7 @@
 # KeyStitch Native
 
+**English** · [한국어](./README.ko.md)
+
 ```text
 Ctrl ─── KeyStitch ─── ⌘
 ```
