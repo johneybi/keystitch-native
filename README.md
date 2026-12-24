@@ -23,6 +23,15 @@ KeyStitch Native is a GPL-3.0-or-later derivative of [Lan Mouse](https://github.
 
 The measured experiments document the keyboard/IME path through Virtual HID, the authenticated wire replay, and physical keyboard/mouse tests at their recorded source revisions.
 
+## Source verification
+
+A clean Windows GNU checkout of the beta source passed 17 library unit tests and three isolated authenticated TCP/UDP loopback tests. The loopback cases use synthetic events and dummy input emulation, with no system clipboard access.
+
+```sh
+cargo test --locked --no-default-features --lib
+cargo test --locked --no-default-features --lib -- --ignored --test-threads=1
+```
+
 ## Current status
 
 Source snapshot: **0.2.0-beta.1**. The current personal beta is Windows sender → macOS receiver, with an approved Karabiner Virtual HID driver. Local packages are for evaluation. A public signed installer, notarization, graphical configuration, and unattended distribution remain future work.
